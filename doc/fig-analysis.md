@@ -34,7 +34,7 @@ TS 103 176 clause 4 states the rule behind all verdicts: the nominal rates shoul
 
 ## 2. What is analysed
 
-*Status: implemented, except where noted.*
+*Status: implemented.*
 
 - Every FIB of the FIC of every frame, as received: from the EDI `deti` TAG item, or from the
   ETI(NI) frame. The analysis works on the FIC alone, next to (and independently of) the FIC
@@ -310,8 +310,10 @@ A burst is an **event**, judged when its window is over:
   announcement), with the "one third" rule for DEGRADED (half a repetition of rounding).
 - **Intervals:** the longest interval between two repetitions, **including the silence from the
   last repetition to the end of the window** (to now while the window is open), so that a burst
-  that stops early doesn't score better than one that slows down. Same thresholds as the periodic
-  checks. The longest interval shown for an event includes that silence.
+  that stops early doesn't score better than one that slows down. The end of the window is its
+  last transmission frame (5 s after the first repetition: 52 transmission frames, 4992 ms), so the
+  silence is a whole number of transmission frames too. Same thresholds as the periodic checks. The
+  longest interval shown for an event includes that silence.
 - **Short windows:** the window ends earlier when the burst legitimately ends: a start of
   announcement when the announcement ends (a 1 s announcement is judged on 1 s) or when a new one
   starts on the same entity (New flag, change of the ASw flags), an end of announcement when the
@@ -349,9 +351,10 @@ Each entity, check, FIG and event gets a verdict, shown with a symbol as well as
 | Degraded | ~ | slower than nominal, but not below one third of it (the minimum allowed) |
 | Not compliant | ✗ | below one third of the nominal rate |
 | Observing | … | not enough data yet (one occurrence, not overdue) |
-| — | | nothing to judge (no requirement, not measurable, already in progress) |
+| — | | nothing to judge (no requirement, not measurable, already in progress, not judged because of missing data, no longer signalled for "last 60 s", signalled again) |
 
-A check takes the worst verdict of its entities (or events); a FIG takes the worst of its checks.
+A check takes the worst verdict of its entities still signalled (7.3), or of its events; a FIG takes
+the worst of its checks - FIG 1/n and 2/n, which share the label checks, that of their own entities.
 
 ### 7.2 Periodic thresholds
 
@@ -430,6 +433,10 @@ has no "last 60 s" verdict.
 ## 8. The window
 
 *Status: implemented.*
+
+The first time it is opened, the window takes the size of the main window and is centred on it (so
+that the tables, the entities with their two verdicts and their state next to the histogram, have
+as much room as the main window); afterwards it keeps the size and position it is given.
 
 - **Summary:** observation time and counters (section 4), with the FIC capacity note.
 - **Repetition (ETSI):** one row per check that has seen something: FIG, usage, requirement, what

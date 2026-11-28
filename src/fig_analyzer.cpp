@@ -1255,7 +1255,9 @@ FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, 
 // window (or to now, while it is open) - a burst that stops early doesn't score better than one
 // that slows down
 double FIGAnalyzer::EventMaxGap(const Event& event) const {
-	double window_end_ms = event.t0_ms + event.window_ms;
+	// the end of the window: its last transmission frame (e.g. 52 transmission frames, 4992 ms, after
+	// the first repetition for 5 s)
+	double window_end_ms = event.t0_ms + std::floor(event.window_ms / TF_MS + 1e-9) * TF_MS;
 	double silence_ms = std::max(0.0, (event.complete ? window_end_ms : std::min(now_ms, window_end_ms)) - event.gaps.last_ms);
 	return std::max(event.gaps.max_gap_ms, silence_ms);
 }
