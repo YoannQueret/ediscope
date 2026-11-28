@@ -416,6 +416,7 @@ private:
 	void EnsembleProcessFrame(const uint8_t *data) override;
 	void EnsembleUpdateProgress(const ENSEMBLE_PROGRESS& progress) override;
 	void EnsembleDoRegularWork() override;
+	void EnsembleInputInterrupted() override {fig_analyzer.Discontinuity();}
 
 	// EnsemblePlayerObserver (player threads)
 	void EnsembleChangeFormat(const AUDIO_SERVICE_FORMAT& format) override;
@@ -425,9 +426,9 @@ private:
 	void EnsembleEDITiming(const EDI_TIMING& timing) override;
 	void EnsembleProcessFIC(const uint8_t *data, size_t len) override {fic_decoder->Process(data, len);}
 	// the FIG analysis: every FIC on reception (see EnsemblePlayerObserver::EnsembleAnalyzeFIC)
-	void EnsembleAnalyzeFIC(const uint8_t *data, size_t len, const ENSEMBLE_FRAME_INFO& /*info*/) override {
+	void EnsembleAnalyzeFIC(const uint8_t *data, size_t len, const ENSEMBLE_FRAME_INFO& info) override {
 		if(fig_analysis_running)
-			fig_analyzer.ProcessFIC(data, len);
+			fig_analyzer.ProcessFIC(data, len, info.dlfc, info.fct, info.fp);
 	}
 	void EnsembleProcessMNSC(int fp, const uint8_t *mnsc) override {mnsc_decoder->Process(fp, mnsc);}
 	void EnsembleProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t* fpad_data) override {pad_decoder->Process(xpad_data, xpad_len, exact_xpad_len, fpad_data);}

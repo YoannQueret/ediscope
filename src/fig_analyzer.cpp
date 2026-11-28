@@ -19,7 +19,9 @@
 #include "fig_analyzer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <iterator>
 
 #include "fic_decoder.h"
 #include "tools.h"
@@ -30,6 +32,12 @@ static const double FRAME_MS = 24.0;
 // the 96 ms cycle may move by up to this much without its repetition really being any slower
 static const double TOLERANCE_MS = 8.0;
 static const size_t MAX_EVENTS = 500;
+// that many frames dropped in a row (duplicates, out of order): the frame index itself has jumped
+// (e.g. a file made of several recordings) - the analysis resyncs on it
+static const int RESYNC_AFTER_REJECTED = 8;
+// how long missing data is remembered: beyond that, an interval reaching further back is taken as
+// possibly spanning missing data
+static const double MISSING_KEPT_MS = 30 * 60 * 1000;
 
 // the database keys used below pack their fields into 64 bits - the FIG/check it belongs to is
 // known from the map it is stored in
@@ -43,19 +51,20 @@ static std::string Hex(uint32_t value, int nibbles) {
 
 
 // --- FIGGapStats -----------------------------------------------------------------
-void FIGGapStats::Add(double t_ms) {
-	if(count == 0) {
+void FIGGapStats::Occurred(double t_ms) {
+	if(count == 0)
 		first_ms = t_ms;
-	} else {
-		double gap = t_ms - last_ms;
-		if(count == 1 || gap < min_gap_ms)
-			min_gap_ms = gap;
-		if(gap > max_gap_ms)
-			max_gap_ms = gap;
-		sum_gap_ms += gap;
-	}
 	last_ms = t_ms;
 	count++;
+}
+
+void FIGGapStats::AddGap(double gap_ms) {
+	if(gaps == 0 || gap_ms < min_gap_ms)
+		min_gap_ms = gap_ms;
+	if(gap_ms > max_gap_ms)
+		max_gap_ms = gap_ms;
+	sum_gap_ms += gap_ms;
+	gaps++;
 }
 
 
@@ -143,7 +152,23 @@ void FIGAnalyzer::InitChecks() {
 void FIGAnalyzer::Reset() {
 	std::lock_guard<std::mutex> lock(mutex);
 	now_ms = 0;
+	fib_ms = FRAME_MS / 3;
+	frame_pos = 0;
+	frame_index = -1;
+	frame_modulus = 0;
+	prev_fct = -1;
+	prev_fp = -1;
+	fp_valid = true;
+	discontinuity_pending = false;
+	rejected_in_row = 0;
 	frames = 0;
+	frames_lost = 0;
+	duplicates = 0;
+	out_of_order = 0;
+	discontinuities = 0;
+	index_mismatches = 0;
+	missing.clear();
+	missing_pruned_until_ms = 0;
 	fibs = 0;
 	fib_crc_errors = 0;
 	fig_bytes = 0;
@@ -220,17 +245,170 @@ std::string FIGAnalyzer::AnnouncementTypeName(uint16_t asw) {
 }
 
 
-// --- feeding -----------------------------------------------------------------
-void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len) {
+// --- time base -----------------------------------------------------------------
+int FIGAnalyzer::FrameIndex(int dlfc, int fct, int fp, int& modulus) {
+	// EDI: the DLFC, i.e. the CIF count modulo 5000
+	if(dlfc >= 0 && dlfc < 5000) {
+		modulus = 5000;
+		return dlfc;
+	}
+	if(fct < 0 || fct >= 250) {
+		modulus = 0;
+		return -1;
+	}
+
+	// ETI: the CIF count modulo 1000, from FCT (CIF count mod 250) and FP (CIF count mod 8) - as long
+	// as FP does follow the CIF count: FCT one on but FP not, or FCT and FP of different parity
+	// (impossible for two counts of the same CIF), and FCT is used alone from then on
+	if(fp_valid && fp >= 0) {
+		bool fct_next = prev_fct >= 0 && (fct - prev_fct + 250) % 250 == 1;
+		if((fct_next && prev_fp >= 0 && (fp - prev_fp + 8) % 8 != 1) || (fct & 1) != (fp & 1)) {
+			fp_valid = false;
+			fprintf(stderr, "FIGAnalyzer: FP doesn't follow the CIF count - frame index from FCT alone\n");
+			// the FIG 0/0 cross-check so far was against an index now known to be wrong
+			index_mismatches = 0;
+		}
+	}
+	if(fp_valid && fp >= 0) {
+		for(int index = fct; index < 1000; index += 250) {
+			if(index % 8 == fp) {
+				modulus = 1000;
+				return index;
+			}
+		}
+	}
+	modulus = 250;
+	return fct;
+}
+
+void FIGAnalyzer::AddMissing(double start_ms, double end_ms) {
+	if(!missing.empty() && start_ms <= missing.back().end_ms)
+		missing.back().end_ms = std::max(missing.back().end_ms, end_ms);
+	else
+		missing.push_back({start_ms, end_ms});
+
+	while(!missing.empty() && missing.front().end_ms < now_ms - MISSING_KEPT_MS) {
+		missing_pruned_until_ms = missing.front().end_ms;
+		missing.pop_front();
+	}
+
+	// a burst whose window contains missing data can't be judged
+	for(Event& event : events)
+		if(!event.complete && event.note.empty() && start_ms < event.t0_ms + event.window_ms + event.nominal_ms)
+			event.note = "not judged (data missing)";
+}
+
+bool FIGAnalyzer::MissingBetween(double a_ms, double b_ms) const {
+	if(a_ms < missing_pruned_until_ms)
+		return true;
+	// the first range ending after a
+	std::deque<MissingRange>::const_iterator it = std::upper_bound(missing.begin(), missing.end(), a_ms,
+			[](double t, const MissingRange& r) {return t < r.end_ms;});
+	return it != missing.end() && it->start_ms < b_ms;
+}
+
+// The interval from a to b, as far as it can be measured. Missing data in between can only hide
+// occurrences, i.e. make the interval look longer than it is: an interval within the limit is taken
+// as is; a longer one spanning missing data is taken from its parts certainly free of missing data
+// (before the first, after the last) when one of them exceeds the limit too - a guaranteed lower
+// bound; otherwise it isn't measurable.
+double FIGAnalyzer::MeasureGap(double a_ms, double b_ms, double limit_ms, bool& measurable) const {
+	measurable = true;
+	double gap = b_ms - a_ms;
+	if(gap <= limit_ms || !MissingBetween(a_ms, b_ms))
+		return gap;
+
+	double leading = 0;
+	if(a_ms >= missing_pruned_until_ms) {
+		std::deque<MissingRange>::const_iterator first = std::upper_bound(missing.begin(), missing.end(), a_ms,
+				[](double t, const MissingRange& r) {return t < r.end_ms;});
+		leading = first->start_ms - a_ms;
+	}
+	// the last range starting before b
+	std::deque<MissingRange>::const_iterator last = std::lower_bound(missing.begin(), missing.end(), b_ms,
+			[](const MissingRange& r, double t) {return r.start_ms < t;});
+	double last_end_ms = last == missing.begin() ? missing_pruned_until_ms : std::prev(last)->end_ms;
+	double trailing = b_ms - std::min(last_end_ms, b_ms);
+
+	double part = std::max(leading, trailing);
+	if(part > limit_ms)
+		return part;
+	measurable = false;
+	return 0;
+}
+
+void FIGAnalyzer::Discontinuity() {
 	std::lock_guard<std::mutex> lock(mutex);
+	discontinuity_pending = true;
+}
+
+
+// --- feeding -----------------------------------------------------------------
+void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct, int fp) {
+	std::lock_guard<std::mutex> lock(mutex);
+	std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
+
+	int modulus;
+	int index = FrameIndex(dlfc, fct, fp, modulus);
+
+	// frames since the previous one
+	int64_t advance = 1;
+	bool discontinuity = discontinuity_pending;
+	if(frames > 0 && index >= 0 && frame_index >= 0) {
+		// FCT and FP, FCT alone and DLFC are counts of the same CIF with moduli dividing each other
+		int m = std::min(modulus, frame_modulus);
+		int d = (index % m - frame_index % m + m) % m;
+		// the value congruent to d modulo m closest to the time elapsed since the previous frame: d
+		// itself (normal, a few frames lost) or d - m (a frame older than the previous one) as long
+		// as frames come in at their pace or faster (a file); whole wraps added after a long outage
+		double elapsed_frames = std::chrono::duration<double, std::milli>(clock - frame_clock).count() / FRAME_MS;
+		advance = d + (int64_t) std::floor((elapsed_frames - d) / m + 0.5) * m;
+
+		if(advance <= 0) {
+			if(++rejected_in_row < RESYNC_AFTER_REJECTED) {
+				if(advance == 0)
+					duplicates++;
+				else
+					out_of_order++;
+				return;
+			}
+			// the frame index has jumped: resync on it, the time elapsed being all there is to go by
+			advance = std::max<int64_t>(1, std::llround(elapsed_frames));
+			discontinuity = true;
+		}
+		if(advance > 1) {
+			frames_lost += advance - 1;
+			discontinuity = true;
+		}
+	}
+	rejected_in_row = 0;
+	discontinuity_pending = false;
+
+	int64_t prev_pos = frame_pos;
+	if(frames > 0)
+		frame_pos += advance;
+	if(frames > 0 && discontinuity) {
+		discontinuities++;
+		// the frames lost - or, if none (e.g. a reconnection without any), a mark just before this
+		// frame, so that intervals across the discontinuity are known to span it
+		double end_ms = frame_pos * FRAME_MS;
+		AddMissing(std::min((prev_pos + 1) * FRAME_MS, end_ms - 0.5), end_ms);
+	}
+	frame_index = index;
+	frame_modulus = modulus;
+	frame_clock = clock;
+	prev_fct = fct;
+	prev_fp = fp;
+	frames++;
 
 	size_t fib_count = len / 32;
+	if(fib_count)
+		fib_ms = FRAME_MS / fib_count;
 	for(size_t i = 0; i < fib_count; i++) {
-		now_ms = frames * FRAME_MS + i * FRAME_MS / fib_count;
+		now_ms = frame_pos * FRAME_MS + i * fib_ms;
 		ProcessFIB(data + i * 32);
 	}
-	frames++;
-	now_ms = frames * FRAME_MS;
+	now_ms = (frame_pos + 1) * FRAME_MS;
 
 	CloseExpiredEvents();
 }
@@ -242,6 +420,7 @@ void FIGAnalyzer::ProcessFIB(const uint8_t *fib) {
 	uint16_t crc_calced = CalcCRC::CalcCRC_CRC16_CCITT.Calc(fib, 30);
 	if(crc_stored != crc_calced) {
 		fib_crc_errors++;
+		AddMissing(now_ms, now_ms + fib_ms);
 		return;
 	}
 
@@ -270,9 +449,18 @@ void FIGAnalyzer::ProcessFIG(int type, const uint8_t *data, size_t len) {
 		ext = data[0] & 0x07;
 	std::string name = "FIG " + std::to_string(type) + (ext >= 0 ? "/" + std::to_string(ext) : "");
 	Fig& fig = figs[name];
-	if(fig.gaps.count == 0)
+	if(fig.gaps.count == 0) {
 		fig.description = FIGDescription(type, ext);
-	fig.gaps.Add(now_ms);
+	} else {
+		// no requirement at this level: any interval spanning missing data from its certain parts
+		bool measurable;
+		double gap = MeasureGap(fig.gaps.last_ms, now_ms, 0, measurable);
+		if(measurable)
+			fig.gaps.AddGap(gap);
+		else
+			fig.gaps.unmeasurable++;
+	}
+	fig.gaps.Occurred(now_ms);
 	fig.bytes += 1 + len;
 
 	switch(type) {
@@ -405,6 +593,17 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	switch(ext) {
 	case 0:
 		Occurrence("0/0", 0, "Ensemble");
+		// cross-check: the CIF count (EN 300 401 clause 6.4.1) is the one of the frame carrying it
+		if(len >= 4 && frame_index >= 0) {
+			int cif_high = data[2] & 0x1F;
+			int cif_low = data[3];
+			if(cif_high < 20 && cif_low < 250 && (cif_high * 250 + cif_low) % frame_modulus != frame_index) {
+				if(index_mismatches == 0)
+					fprintf(stderr, "FIGAnalyzer: FIG 0/0 CIF count %d doesn't match the frame index %d (modulo %d)\n",
+							cif_high * 250 + cif_low, frame_index, frame_modulus);
+				index_mismatches++;
+			}
+		}
 		break;
 	case 1:
 		for(size_t offset = 0; offset + 3 <= len;) {
@@ -601,11 +800,19 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 	if(it == checks.end())
 		return;
 	Entity& entity = it->second.entities[key];
-	if(entity.gaps.count == 0)
+	if(entity.gaps.count == 0) {
 		entity.name = name;
-	else
-		entity.histogram.Add(now_ms - entity.gaps.last_ms, it->second.nominal_ms);
-	entity.gaps.Add(now_ms);
+	} else {
+		bool measurable;
+		double gap = MeasureGap(entity.gaps.last_ms, now_ms, it->second.nominal_ms + TOLERANCE_MS, measurable);
+		if(measurable) {
+			entity.gaps.AddGap(gap);
+			entity.histogram.Add(gap, it->second.nominal_ms);
+		} else {
+			entity.gaps.unmeasurable++;
+		}
+	}
+	entity.gaps.Occurred(now_ms);
 }
 
 FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms) {
@@ -681,9 +888,13 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 }
 
 void FIGAnalyzer::AddToEvent(Event& event) {
-	if(event.gaps.count)
-		event.histogram.Add(now_ms - event.gaps.last_ms, event.nominal_ms);
-	event.gaps.Add(now_ms);
+	// a burst with missing data in its window isn't judged at all (see AddMissing)
+	if(event.gaps.count) {
+		double gap = now_ms - event.gaps.last_ms;
+		event.histogram.Add(gap, event.nominal_ms);
+		event.gaps.AddGap(gap);
+	}
+	event.gaps.Occurred(now_ms);
 }
 
 void FIGAnalyzer::CloseExpiredEvents() {
@@ -758,7 +969,13 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 	std::lock_guard<std::mutex> lock(mutex);
 
 	FIG_ANALYSIS_SNAPSHOT snapshot;
-	snapshot.observed_ms = now_ms;
+	snapshot.observed_ms = frames ? now_ms : 0;
+	snapshot.frames = frames;
+	snapshot.frames_lost = frames_lost;
+	snapshot.duplicates = duplicates;
+	snapshot.out_of_order = out_of_order;
+	snapshot.discontinuities = discontinuities;
+	snapshot.index_mismatches = index_mismatches;
 	snapshot.fibs = fibs;
 	snapshot.fib_crc_errors = fib_crc_errors;
 	uint64_t good_fibs = fibs - fib_crc_errors;
@@ -798,13 +1015,28 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 				e.name = entity.name;
 				e.count = entity.gaps.count;
 				e.since_last_ms = now_ms - entity.gaps.last_ms;
+				e.intervals = entity.gaps.gaps;
 				e.min_gap_ms = entity.gaps.min_gap_ms;
 				e.avg_gap_ms = entity.gaps.AvgGap();
-				e.max_gap_ms = std::max(entity.gaps.max_gap_ms, e.since_last_ms);
-				// for the slowly repeated databases (10 s, 2 min), the wait from the start of the
-				// observation until an entity's first occurrence counts too - it is at least that long
-				if(check.nominal_ms >= 10000)
-					e.max_gap_ms = std::max(e.max_gap_ms, entity.gaps.first_ms);
+				e.max_gap_ms = entity.gaps.max_gap_ms;
+				e.unmeasurable = entity.gaps.unmeasurable;
+
+				// the current interval, and for the slowly repeated databases (10 s, 2 min) the wait
+				// from the start of the observation until the first occurrence - it is at least that long
+				double limit_ms = check.nominal_ms + TOLERANCE_MS;
+				bool measurable;
+				double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
+				if(measurable)
+					e.max_gap_ms = std::max(e.max_gap_ms, current_ms);
+				else
+					e.unmeasurable++;
+				if(check.nominal_ms >= 10000) {
+					double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
+					if(measurable)
+						e.max_gap_ms = std::max(e.max_gap_ms, first_ms);
+					else
+						e.unmeasurable++;
+				}
 				e.verdict = PeriodicVerdict(e.max_gap_ms, entity.gaps.count > 1, check.nominal_ms);
 				e.histogram = entity.histogram;
 				c.histogram.Merge(entity.histogram);
@@ -841,8 +1073,11 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		f.count = kv.second.gaps.count;
 		f.bytes = kv.second.bytes;
 		f.rate_per_s = now_ms > 0 ? f.count * 1000.0 / now_ms : 0;
-		// including the wait for its very first occurrence
-		f.max_gap_ms = std::max({kv.second.gaps.max_gap_ms, now_ms - kv.second.gaps.last_ms, kv.second.gaps.first_ms});
+		// including the current interval and the wait for its very first occurrence
+		bool measurable;
+		double current_ms = MeasureGap(kv.second.gaps.last_ms, now_ms, 0, measurable);
+		double first_ms = MeasureGap(0, kv.second.gaps.first_ms, 0, measurable);
+		f.max_gap_ms = std::max({kv.second.gaps.max_gap_ms, current_ms, first_ms});
 
 		// FIG 1/x and 2/x share one check each
 		std::string check_fig = f.fig;

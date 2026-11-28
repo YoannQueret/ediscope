@@ -69,6 +69,8 @@ public:
 	virtual void EnsembleProcessFrame(const uint8_t* /*data*/) {}
 	virtual void EnsembleUpdateProgress(const ENSEMBLE_PROGRESS& /*progress*/) {}
 	virtual void EnsembleDoRegularWork() {}
+	// the input was interrupted and is being reconnected: the next frame follows a discontinuity
+	virtual void EnsembleInputInterrupted() {}
 };
 
 

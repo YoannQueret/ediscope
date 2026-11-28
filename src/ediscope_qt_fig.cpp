@@ -185,6 +185,9 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	summary_label = new QLabel(this);
 	summary_label->setFont(EDIScopeQtTheme::MonoFont());
 	summary_label->setTextFormat(Qt::RichText);
+	summary_label->setToolTip("Frames are dated by the frame counter carried with each FIC (EDI: DLFC; ETI: FCT and FP), so lost frames "
+			"are counted in the observed time, and duplicates and frames out of order are dropped.\n"
+			"Lost frames and FIBs with a CRC error are missing data: an interval spanning it is judged on its parts certainly free of it.");
 	header->addWidget(summary_label, 1);
 	QPushButton *reset_button = new QPushButton("Reset", this);
 	reset_button->setToolTip("Start the measurement again from now");
@@ -233,7 +236,9 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	QHBoxLayout *detail_row = new QHBoxLayout();
 	detail_row->setSpacing(14);
 	detail_stack = new QStackedWidget(detail);
-	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Verdict"}, detail_stack);
+	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Verdict"}, detail_stack);
+	entities_view->horizontalHeaderItem(6)->setToolTip("Intervals not judged: they span missing data (lost frames, FIBs with a CRC error) "
+			"and none of their parts certainly free of it exceeds the limit");
 	entities_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	entities_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	detail_stack->addWidget(entities_view);
@@ -375,12 +380,20 @@ void EDIScopeQtFIGWindow::Refresh() {
 	snapshot = snapshot_provider();
 
 	// --- summary ---
-	QString crc = QString::number(snapshot.fib_crc_errors);
-	if(snapshot.fib_crc_errors)
-		crc = "<span style=\"color: " + EDIScopeQtTheme::warning.name() + ";\">" + crc + "</span>";
-	summary_label->setText(QString("Observed: <b>%1</b> &nbsp;·&nbsp; FIBs: %2 (CRC errors: %3) &nbsp;·&nbsp; FIC load: %4 % &nbsp;·&nbsp; Services: %5, components: %6")
+	// a count of problems: in bold and the warning colour when not zero
+	auto problems = [](uint64_t count) {
+		QString text = QString::number(count);
+		return count ? "<b style=\"color: " + EDIScopeQtTheme::warning.name() + ";\">" + text + "</b>" : text;
+	};
+	QString mismatches;
+	if(snapshot.index_mismatches)
+		mismatches = " &nbsp;·&nbsp; FIG 0/0 CIF count mismatches: " + problems(snapshot.index_mismatches);
+	summary_label->setText(QString("Observed: <b>%1</b> &nbsp;·&nbsp; Frames: %2 (lost: %3, duplicates: %4, out of order: %5, discontinuities: %6)%7<br>"
+			"FIBs: %8 (CRC errors: %9) &nbsp;·&nbsp; FIC load: %10 % &nbsp;·&nbsp; Services: %11, components: %12")
 			.arg(QString::fromStdString(StringTools::MsToTimecode((long int) snapshot.observed_ms)))
-			.arg(snapshot.fibs).arg(crc)
+			.arg(snapshot.frames).arg(problems(snapshot.frames_lost)).arg(problems(snapshot.duplicates))
+			.arg(problems(snapshot.out_of_order)).arg(problems(snapshot.discontinuities)).arg(mismatches)
+			.arg(snapshot.fibs).arg(problems(snapshot.fib_crc_errors))
 			.arg(snapshot.fic_load * 100, 0, 'f', 1)
 			.arg(snapshot.services).arg(snapshot.components));
 
@@ -484,11 +497,12 @@ void EDIScopeQtFIGWindow::RefreshDetail() {
 		int row = (int) i;
 		SetCell(entities_view, row, 0, QString::fromStdString(e.name), true);
 		SetCell(entities_view, row, 1, QString::number(e.count), true);
-		SetCell(entities_view, row, 2, e.count > 1 ? Interval(e.min_gap_ms) : QString(), true);
-		SetCell(entities_view, row, 3, e.count > 1 ? Interval(e.avg_gap_ms) : QString(), true);
+		SetCell(entities_view, row, 2, e.intervals ? Interval(e.min_gap_ms) : QString(), true);
+		SetCell(entities_view, row, 3, e.intervals ? Interval(e.avg_gap_ms) : QString(), true);
 		SetCell(entities_view, row, 4, Interval(e.max_gap_ms), true);
 		SetCell(entities_view, row, 5, Interval(e.since_last_ms), true);
-		SetVerdictCell(entities_view, row, 6, e.verdict);
+		SetCell(entities_view, row, 6, e.unmeasurable ? QString::number(e.unmeasurable) : QString(), true);
+		SetVerdictCell(entities_view, row, 7, e.verdict);
 	}
 	entities_view->clearSelection();
 	for(int row = 0; row < entities_view->rowCount(); row++)

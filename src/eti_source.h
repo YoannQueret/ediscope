@@ -25,7 +25,21 @@
 // --- ETISource -----------------------------------------------------------------
 class ETISource : public EnsembleSource {
 private:
-	bool CheckFrameCompleted(const SYNC_MAGIC& /*matched_sync_magic*/) {return true;}
+	// a false sync (the FSYNC pattern within other data) is told by the header CRC (FC, STC, EOH
+	// MNSC): skipped, so that the reception resyncs on the next FSYNC instead of losing the frame that
+	// follows; a null transmission frame (no header) is left to the player
+	bool CheckFrameCompleted(const SYNC_MAGIC& /*matched_sync_magic*/) {
+		const uint8_t *frame = &ensemble_frame[0];
+		if(frame[4] == 0xFF && frame[5] == 0xFF && frame[6] == 0xFF && frame[7] == 0xFF)
+			return true;
+		size_t header_len = 4 + (frame[5] & 0x7F) * 4 + 2;
+		uint16_t crc_stored = frame[4 + header_len] << 8 | frame[4 + header_len + 1];
+		if(crc_stored != CalcCRC::CalcCRC_CRC16_CCITT.Calc(frame + 4, header_len)) {
+			frame_invalid = true;
+			return false;
+		}
+		return true;
+	}
 public:
 	ETISource(std::string filename, EnsembleSourceObserver *observer) : EnsembleSource(filename, observer, "ETI", 6144) {
 		AddSyncMagic(1, {0x07, 0x3A, 0xB6}, "FSYNC0");

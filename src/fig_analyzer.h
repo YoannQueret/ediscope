@@ -24,6 +24,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -47,22 +48,29 @@
 //
 // Repetition is measured per entity - each sub-channel for FIG 0/1, each service for FIG 0/2 or
 // FIG 1/1, each database key for FIG 0/6/0/21/0/24, ... - since that is how the requirements are
-// phrased. Time is counted in frames (24 ms each), so network jitter doesn't affect the figures.
+// phrased. Time is counted in frames (24 ms each), from the frame index carried with each FIC
+// (EDI DLFC, ETI FCT and FP): network jitter doesn't affect the figures, and lost, duplicated or
+// reordered frames are told apart. Missing data (lost frames, FIBs with a CRC error) can only hide
+// occurrences, so an interval spanning it is judged on its parts certainly free of it.
+// See doc/fig-analysis.md.
 // Fed with the raw FIC of every frame, independently of (and next to) FICDecoder.
 
 enum class FIGVerdict {NONE, OBSERVING, OK, DEGRADED, FAIL};
 
-// interval statistics of a series of occurrences
+// a series of occurrences and the intervals measured between them
 struct FIGGapStats {
-	uint64_t count = 0;
+	uint64_t count = 0;			// occurrences
 	double first_ms = 0;
 	double last_ms = 0;
+	uint64_t gaps = 0;			// intervals measured
 	double min_gap_ms = 0;
 	double max_gap_ms = 0;
 	double sum_gap_ms = 0;
+	uint64_t unmeasurable = 0;	// intervals not measurable (spanning missing data)
 
-	void Add(double t_ms);
-	double AvgGap() const {return count > 1 ? sum_gap_ms / (count - 1) : 0;}
+	void Occurred(double t_ms);
+	void AddGap(double gap_ms);
+	double AvgGap() const {return gaps ? sum_gap_ms / gaps : 0;}
 };
 
 // distribution of the intervals between repetitions, in classes relative to the nominal interval:
@@ -82,9 +90,11 @@ struct FIG_ANALYSIS_ENTITY {
 	std::string name;
 	uint64_t count;
 	double since_last_ms;	// time since its last occurrence
-	double min_gap_ms;		// 0 if fewer than 2 occurrences
+	uint64_t intervals;		// intervals measured (min/avg only meaningful if any)
+	double min_gap_ms;
 	double avg_gap_ms;
-	double max_gap_ms;		// largest interval, including the current one (since_last_ms)
+	double max_gap_ms;		// largest interval measured, including the current one (since_last_ms)
+	uint64_t unmeasurable;	// intervals not measurable (spanning missing data), including the current one
 	FIGVerdict verdict;
 	FIGHistogram histogram;	// of the completed intervals (not the current one)
 };
@@ -130,7 +140,13 @@ struct FIG_ANALYSIS_EVENT {
 };
 
 struct FIG_ANALYSIS_SNAPSHOT {
-	double observed_ms = 0;
+	double observed_ms = 0;		// from the frame index, lost frames included
+	uint64_t frames = 0;		// analysed
+	uint64_t frames_lost = 0;
+	uint64_t duplicates = 0;	// dropped
+	uint64_t out_of_order = 0;	// dropped
+	uint64_t discontinuities = 0;	// lost frames, reconnections, jumps of the frame index
+	uint64_t index_mismatches = 0;	// FIG 0/0 CIF count not matching the frame index
 	uint64_t fibs = 0;
 	uint64_t fib_crc_errors = 0;
 	double fic_load = 0;		// share of the FIB bytes carrying FIGs (vs. padding)
@@ -199,8 +215,34 @@ private:
 
 	std::mutex mutex;
 
+	// missing data (lost frames, FIBs with a CRC error), in observation time, oldest first, merged
+	struct MissingRange {
+		double start_ms;
+		double end_ms;
+	};
+
 	double now_ms;			// observation time of the FIB being processed
+	double fib_ms;			// time quantum of a FIB in the current frame
+
+	// time base: the frame index carried with each FIC (doc/fig-analysis.md section 3.1)
+	int64_t frame_pos;		// position of the current frame, in frames since the first one
+	int frame_index;		// frame index of the current frame (-1: none), modulo frame_modulus
+	int frame_modulus;
+	std::chrono::steady_clock::time_point frame_clock;	// when the current frame was received
+	int prev_fct;			// FCT and FP of the current frame (-1: none)
+	int prev_fp;
+	bool fp_valid;			// FP follows the CIF count (else FCT is used alone)
+	bool discontinuity_pending;	// signalled by the source (e.g. a reconnection)
+	int rejected_in_row;	// frames dropped in a row (duplicates, out of order)
+
 	uint64_t frames;
+	uint64_t frames_lost;
+	uint64_t duplicates;
+	uint64_t out_of_order;
+	uint64_t discontinuities;
+	uint64_t index_mismatches;
+	std::deque<MissingRange> missing;
+	double missing_pruned_until_ms;	// missing data before this time is no longer known
 	uint64_t fibs;
 	uint64_t fib_crc_errors;
 	uint64_t fig_bytes;
@@ -220,6 +262,11 @@ private:
 	void AddToEvent(Event& event);
 	void CloseExpiredEvents();
 
+	int FrameIndex(int dlfc, int fct, int fp, int& modulus);
+	void AddMissing(double start_ms, double end_ms);
+	bool MissingBetween(double a_ms, double b_ms) const;
+	double MeasureGap(double a_ms, double b_ms, double limit_ms, bool& measurable) const;
+
 	void ProcessFIB(const uint8_t *fib);
 	void ProcessFIG(int type, const uint8_t *data, size_t len);
 	void ProcessFIG0(const uint8_t *data, size_t len);
@@ -231,8 +278,11 @@ private:
 public:
 	FIGAnalyzer();
 
-	// one frame's FIC (3 FIBs in transmission mode I/II/IV, 4 in mode III) - 24 ms of observation
-	void ProcessFIC(const uint8_t *data, size_t len);
+	// one frame's FIC (3 FIBs in transmission mode I/II/IV, 4 in mode III) - 24 ms of observation -
+	// with the frame counters carried with it (-1: not available): EDI DLFC, ETI/EDI FCT and FP
+	void ProcessFIC(const uint8_t *data, size_t len, int dlfc = -1, int fct = -1, int fp = -1);
+	// the input was interrupted (e.g. the source reconnects): the next frame follows a discontinuity
+	void Discontinuity();
 	void Reset();
 
 	FIG_ANALYSIS_SNAPSHOT Snapshot();

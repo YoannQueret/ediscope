@@ -208,6 +208,7 @@ int EnsembleSource::Main() {
 			return result;
 
 		fprintf(stderr, "EnsembleSource: connection lost, reconnecting in %ds...\n", RECONNECT_DELAY_S);
+		observer->EnsembleInputInterrupted();
 		if(!WaitBeforeReconnect())
 			return 0;
 	}
