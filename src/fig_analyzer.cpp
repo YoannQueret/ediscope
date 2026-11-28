@@ -240,7 +240,9 @@ std::string FIGAnalyzer::FIGDescription(int type, int ext) {
 
 std::string FIGAnalyzer::FormatInterval(double ms) {
 	char buf[32];
-	if(ms < 1000)
+	// in ms up to 10 s: the limits are whole transmission frames (e.g. 1056 ms for 1 s), which a
+	// rounded "1.1 s" would blur
+	if(ms < 10000)
 		snprintf(buf, sizeof(buf), "%.0f ms", ms);
 	else if(ms < 60000)
 		snprintf(buf, sizeof(buf), "%.1f s", ms / 1000);
