@@ -261,19 +261,31 @@ against ETSI TS 103 176 (clause 4 and table 1):
 
 The repetition is measured per entity (each sub-channel, service,
 component, linkage set, frequency entry, label, ...), as the standard
-phrases it, and time is counted in frames, so network jitter doesn't
-affect it. Each requirement gets a verdict: ✓ at the nominal rate, ~
-slower but not below one third of it (the minimum the standard allows),
-✗ below, or "…" while the observation is still too short to tell.
-Selecting a requirement shows its measurement per entity, or per event
-for the bursts.
+phrases it. Each FIC is dated by the frame counter carried with it (EDI:
+DLFC; ETI: FCT and FP) and counted in 96 ms transmission frames, as a
+receiver gets it on air: network jitter doesn't affect the figures, and
+lost, duplicated or reordered frames are counted instead of distorting
+them. An interval spanning missing data (lost frames, FIBs with a CRC
+error) is only judged on what is certain about it.
+
+Each requirement gets a verdict: ✓ at the nominal rate, ~ slower but not
+below one third of it (the minimum the standard allows), ✗ below, or "…"
+while the observation is still too short to tell - twice: since the
+start of the analysis (the audit view) and over the last 60 seconds (the
+present state). An entity no longer signalled (e.g. removed by a
+reconfiguration) is left out of the verdicts. Selecting a requirement
+shows its measurement per entity, or per event for the bursts.
 
 The window also lists every FIG seen (count, rate, bytes, longest
 interval) and every burst (CEI, announcements) with its own verdict,
-together with the FIC load, the FIB CRC errors and - from the number of
-service components - what the FIC capacity allows according to the
-standard. The analysis runs all the time, from the moment a source is
-started; "Reset" starts it again.
+together with the frames lost, duplicated or out of order, the FIC load,
+the FIB CRC errors and - from the number of service components - what
+the FIC capacity allows according to the standard. The analysis starts
+when the window is opened, then runs until the source changes, whether
+the window stays open or not; "Reset" starts it again.
+
+How the analysis works in detail, and the choices made where the
+standards leave room: [doc/fig-analysis.md](doc/fig-analysis.md).
 
 
 ### Links
