@@ -327,6 +327,9 @@ void EDIScopeQtFIGWindow::AlignToParent() {
 		return;
 	positioned = true;
 
+	// the size of the main window: room for the tables (the entities with their two verdicts and
+	// state, next to the histogram) as much as the main window has
+	resize(main_window->size());
 	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
