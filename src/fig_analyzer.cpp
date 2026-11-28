@@ -19,6 +19,7 @@
 #include "fig_analyzer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -40,9 +41,10 @@ static const int RESYNC_AFTER_REJECTED = 8;
 // possibly spanning missing data
 static const double MISSING_KEPT_MS = 30 * 60 * 1000;
 
-// the database keys used below pack their fields into 64 bits - the FIG/check it belongs to is
-// known from the map it is stored in
-static uint64_t Key(uint64_t a, uint64_t b = 0, uint64_t c = 0) {return a << 40 | b << 20 | c;}
+// the entity keys pack their identifying fields into 64 bits, in full: a up to 16 bits, b up to 32
+// bits (e.g. a 32-bit SId), c up to 16 bits - the check it belongs to is known from the map it is
+// stored in
+static uint64_t Key(uint64_t a, uint64_t b = 0, uint64_t c = 0) {return (a & 0xFFFF) << 48 | (b & 0xFFFFFFFF) << 16 | (c & 0xFFFF);}
 
 static std::string Hex(uint32_t value, int nibbles) {
 	char buf[16];
@@ -182,6 +184,7 @@ void FIGAnalyzer::Reset() {
 	out_of_order = 0;
 	discontinuities = 0;
 	index_mismatches = 0;
+	malformed_fields = 0;
 	missing.clear();
 	missing_pruned_until_ms = 0;
 	fibs = 0;
@@ -313,9 +316,12 @@ void FIGAnalyzer::AddMissing(int64_t first_tf, int64_t last_tf) {
 	}
 
 	// a burst whose window contains missing data can't be judged
-	for(Event& event : events)
-		if(!event.complete && event.note.empty() && start_ms < event.t0_ms + event.window_ms + event.nominal_ms)
-			event.note = "not judged (data missing)";
+	for(Event& event : events) {
+		if(!event.complete && event.judged && start_ms < event.t0_ms + event.window_ms + event.nominal_ms) {
+			event.note = event.note.empty() ? "not judged (data missing)" : event.note + "; not judged (data missing)";
+			event.judged = false;
+		}
+	}
 }
 
 // whether missing data may hide an occurrence between transmission frames a and b (excluded: an
@@ -522,6 +528,14 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				(uint32_t) (data[offset] << 8 | data[offset + 1]);
 	};
 	auto sid_name = [&](uint32_t sid) {return "SId " + Hex(sid, pd ? 8 : 4);};
+	// a field cut short by the end of the FIG can't be decoded reliably: not counted, but counted as
+	// a malformed field (the rest of the FIG is then skipped)
+	auto fits = [&](size_t offset, size_t field_len) {
+		if(offset + field_len <= len)
+			return true;
+		malformed_fields++;
+		return false;
+	};
 
 	// MCI of the next configuration: a reconfiguration is being prepared (see VerdictGap)
 	if(cn && !oe && (ext == 1 || ext == 2 || ext == 3 || ext == 4 || ext == 7 || ext == 8 || ext == 13 || ext == 14))
@@ -531,18 +545,19 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	// other ensemble); 0/19 and 0/26 are temporary signalling - handled first
 	switch(ext) {
 	case 6:
-		for(size_t offset = 0; offset + 2 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 2))
+				break;
 			bool id_list_flag = data[offset] & 0x80;
 			bool sh = data[offset] & 0x20;
 			bool ils = data[offset] & 0x10;
 			int lsn = (data[offset] & 0x0F) << 8 | data[offset + 1];
-			offset += 2;
-
 			uint64_t key = Key(pd, (sh ? 2 : 0) | (ils ? 1 : 0), lsn);
 			std::string name = "LSN " + Hex(lsn, 3) + (sh ? ", hard" : ", soft") + (ils ? ", international" : "") + (pd ? ", data" : "");
 
 			if(!id_list_flag) {
-				// short form: activation state (C/N = 1) or CEI (C/N = 0)
+				offset += 2;
+				// short form: activation state (C/N = 1, a control function) or CEI (C/N = 0)
 				if(cn)
 					Occurrence("0/6act", key, name);
 				else
@@ -550,74 +565,110 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				continue;
 			}
 
-			// long form: database start (C/N = 0) or continuation; both carry the activation state
-			if(offset + 1 > len)
+			// long form: start of database (C/N = 0) or continuation; both carry the activation state
+			if(!fits(offset, 3))
 				break;
-			int number_of_ids = data[offset] & 0x0F;
-			offset++;
-			offset += number_of_ids * (pd ? 4 : (ils ? 3 : 2));
+			size_t field_len = 3 + (data[offset + 2] & 0x0F) * (pd ? 4 : (ils ? 3 : 2));
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 
 			Occurrence("0/6act", key, name);
-			if(!cn)
+			if(cn)
+				Continuation("0/6db", key, name);
+			else
 				Occurrence("0/6db", key, name);
 		}
 		return;
 	case 21:
-		for(size_t group_offset = 0; group_offset + 2 <= len;) {
-			size_t length_of_fi_list = (data[group_offset] << 8 | data[group_offset + 1]) & 0x1F;
+		for(size_t group_offset = 0; group_offset < len;) {
+			if(!fits(group_offset, 2))
+				break;
+			size_t length_of_fi_list = data[group_offset + 1] & 0x1F;
 			group_offset += 2;
-			size_t fi_list_end = std::min(group_offset + length_of_fi_list, len);
+			if(!fits(group_offset, length_of_fi_list))
+				break;
+			size_t fi_list_end = group_offset + length_of_fi_list;
 
-			for(size_t offset = group_offset; offset + 3 <= fi_list_end;) {
+			for(size_t offset = group_offset; offset < fi_list_end;) {
+				size_t length_of_freq_list = offset + 3 <= fi_list_end ? data[offset + 2] & 0x07 : 0;
+				if(offset + 3 + length_of_freq_list > fi_list_end) {
+					malformed_fields++;
+					break;
+				}
 				uint16_t id = data[offset] << 8 | data[offset + 1];
 				int rm = (data[offset + 2] >> 4) & 0x0F;
-				size_t length_of_freq_list = data[offset + 2] & 0x07;
 				offset += 3 + length_of_freq_list;
 
 				static const char *ranges[16] = {"DAB", "?", "?", "?", "?", "?", "DRM", "?", "FM", "?", "?", "?", "?", "?", "AMSS", "?"};
 				uint64_t key = Key(oe, id, rm);
 				std::string name = std::string(rm == 8 ? "PI " : rm == 0 ? "EId " : "Id ") + Hex(id, 4) + " (" + ranges[rm] + ")" + (oe ? ", other ensemble/service" : "");
 
-				if(length_of_freq_list == 0)
-					CEI("0/21cei", key, name);
-				else if(!cn)
+				// no frequencies: a CEI with C/N = 0, a control function with C/N = 1
+				if(length_of_freq_list == 0) {
+					if(!cn)
+						CEI("0/21cei", key, name);
+				} else if(cn) {
+					Continuation("0/21db", key, name);
+				} else {
 					Occurrence("0/21db", key, name);
+				}
 			}
 			group_offset = fi_list_end;
 		}
 		return;
 	case 24:
-		for(size_t offset = 0; offset + sid_len + 1 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, sid_len + 1))
+				break;
 			uint32_t sid = read_sid(offset);
-			offset += sid_len;
-			int number_of_eids = data[offset] & 0x0F;
-			offset += 1 + number_of_eids * 2;
+			int number_of_eids = data[offset + sid_len] & 0x0F;
+			size_t field_len = sid_len + 1 + number_of_eids * 2;
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 
 			uint64_t key = Key(oe ? 2 | pd : pd, sid);
 			std::string name = sid_name(sid) + (oe ? ", not in tuned ensemble" : "");
 
-			if(number_of_eids == 0)
-				CEI("0/24cei", key, name);
-			else if(!cn)
+			// no EIds: a CEI with C/N = 0, a control function with C/N = 1
+			if(number_of_eids == 0) {
+				if(!cn)
+					CEI("0/24cei", key, name);
+			} else if(cn) {
+				Continuation("0/24db", key, name);
+			} else {
 				Occurrence("0/24db", key, name);
+			}
 		}
 		return;
 	case 19:
-		for(size_t offset = 0; offset + 4 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 4))
+				break;
+			// b6 of the last byte is Rfa in EN 300 401 V2; in V1 it was the Region flag, adding a byte
+			size_t field_len = data[offset + 3] & 0x40 ? 5 : 4;
+			if(!fits(offset, field_len))
+				break;
 			uint8_t cid = data[offset];
 			uint16_t asw = data[offset + 1] << 8 | data[offset + 2];
-			bool region_flag = data[offset + 3] & 0x40;
-			offset += region_flag ? 5 : 4;
-			Announcement("0/19", Key(0, cid), "Cluster " + Hex(cid, 2), asw);
+			bool new_flag = data[offset + 3] & 0x80;
+			offset += field_len;
+			Announcement("0/19", Key(0, cid), "Cluster " + Hex(cid, 2), asw, new_flag);
 		}
 		return;
 	case 26:
-		// OE announcement switching: only the first field's Cluster Id (current ensemble) and ASw
-		// flags are used - enough to follow the announcement's signalling
-		if(len >= 3) {
-			uint8_t cid = data[0];
-			uint16_t asw = data[1] << 8 | data[2];
-			Announcement("0/26", Key(1, cid), "Cluster " + Hex(cid, 2), asw);
+		// one entity per OE cluster and target service (an announcement can be signalled for
+		// several other ensembles at once, each with its own target)
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 6))
+				break;
+			uint8_t cid = data[offset];
+			uint16_t asw = data[offset + 1] << 8 | data[offset + 2];
+			bool new_flag = data[offset + 3] & 0x80;
+			uint16_t target_sid = data[offset + 4] << 8 | data[offset + 5];
+			offset += 6;
+			Announcement("0/26", Key(cid, target_sid), "OE cluster " + Hex(cid, 2) + ", target SId " + Hex(target_sid, 4), asw, new_flag);
 		}
 		return;
 	}
@@ -628,12 +679,14 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 
 	switch(ext) {
 	case 0:
+		if(!fits(0, 4))
+			break;
 		Occurrence("0/0", 0, "Ensemble");
 		// cross-check: the CIF count (EN 300 401 clause 6.4.1) is the one of the frame carrying it; with
 		// FCT alone (modulus 250), it gives the alignment of the transmission frames
-		if(len >= 4 && (data[2] & 0x1F) < 20 && data[3] < 250 && frame_index >= 0 && frame_modulus % FRAMES_PER_TF)
+		if((data[2] & 0x1F) < 20 && data[3] < 250 && frame_index >= 0 && frame_modulus % FRAMES_PER_TF)
 			tf_offset = (int) ((((data[2] & 0x1F) * 250 + data[3] - frame_pos) % FRAMES_PER_TF + FRAMES_PER_TF) % FRAMES_PER_TF);
-		if(len >= 4 && frame_index >= 0) {
+		if(frame_index >= 0) {
 			int cif_high = data[2] & 0x1F;
 			int cif_low = data[3];
 			if(cif_high < 20 && cif_low < 250 && (cif_high * 250 + cif_low) % frame_modulus != frame_index) {
@@ -645,42 +698,55 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		}
 		break;
 	case 1:
-		for(size_t offset = 0; offset + 3 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 3))
+				break;
 			int subchid = data[offset] >> 2;
-			bool long_form = data[offset + 2] & 0x80;
-			offset += long_form ? 4 : 3;
+			size_t field_len = data[offset + 2] & 0x80 ? 4 : 3;	// long/short form
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence("0/1", Key(0, subchid), "SubChId " + std::to_string(subchid));
 		}
 		break;
-	case 2: {
-		for(size_t offset = 0; offset + sid_len + 1 <= len;) {
+	case 2:
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, sid_len + 1))
+				break;
 			uint32_t sid = read_sid(offset);
-			offset += sid_len;
-			int number_of_comps = data[offset] & 0x0F;
-			offset += 1 + number_of_comps * 2;
+			int number_of_comps = data[offset + sid_len] & 0x0F;
+			size_t field_len = sid_len + 1 + number_of_comps * 2;
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence("0/2", Key(pd, sid), sid_name(sid));
-			service_components[sid] = number_of_comps;
+			service_components[Key(pd, sid)] = number_of_comps;
 		}
-		break; }
+		break;
 	case 3:
-		for(size_t offset = 0; offset + 5 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 5))
+				break;
 			int scid = data[offset] << 4 | data[offset + 1] >> 4;
-			bool scca_flag = data[offset + 1] & 0x01;
-			offset += scca_flag ? 7 : 5;
+			size_t field_len = data[offset + 1] & 0x01 ? 7 : 5;	// with CAOrg
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence("0/3", Key(0, scid), "SCId " + std::to_string(scid));
 		}
 		break;
 	case 5:
 		for(size_t offset = 0; offset < len;) {
-			bool ls_flag = data[offset] & 0x80;
-			if(ls_flag) {
-				if(offset + 3 > len)
+			if(data[offset] & 0x80) {
+				// long form: SCId
+				if(!fits(offset, 3))
 					break;
 				int scid = (data[offset] & 0x0F) << 8 | data[offset + 1];
 				Occurrence("0/5", Key(2, scid), "SCId " + std::to_string(scid));
 				offset += 3;
 			} else {
-				if(offset + 2 > len)
+				// short form: SubChId or FIDCId
+				if(!fits(offset, 2))
 					break;
 				bool msc_fic = data[offset] & 0x40;
 				int id = data[offset] & 0x3F;
@@ -690,37 +756,50 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		}
 		break;
 	case 7:
-		Occurrence("0/7", 0, "Ensemble");
+		if(fits(0, 2))
+			Occurrence("0/7", 0, "Ensemble");
 		break;
 	case 8:
-		for(size_t offset = 0; offset + sid_len + 2 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, sid_len + 2))
+				break;
 			uint32_t sid = read_sid(offset);
-			offset += sid_len;
-			bool ext_flag = data[offset] & 0x80;
-			int scids = data[offset] & 0x0F;
-			offset++;
-			bool ls_flag = data[offset] & 0x80;
-			offset += ls_flag ? 2 : 1;
-			if(ext_flag)
-				offset++;
+			bool ext_flag = data[offset + sid_len] & 0x80;
+			int scids = data[offset + sid_len] & 0x0F;
+			bool ls_flag = data[offset + sid_len + 1] & 0x80;
+			size_t field_len = sid_len + 1 + (ls_flag ? 2 : 1) + (ext_flag ? 1 : 0);
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence(pd ? "0/8d" : "0/8p", Key(0, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
 		}
 		break;
 	case 9:
-		Occurrence("0/9", 0, "Ensemble");
+		if(fits(0, 3))
+			Occurrence("0/9", 0, "Ensemble");
 		break;
 	case 10:
-		Occurrence("0/10", 0, "Date and time");
+		// short form, or long form (UTC flag) with seconds and milliseconds
+		if(fits(0, 4) && fits(0, data[2] & 0x08 ? 6 : 4))
+			Occurrence("0/10", 0, "Date and time");
 		break;
 	case 13:
-		for(size_t offset = 0; offset + sid_len + 1 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, sid_len + 1))
+				break;
 			uint32_t sid = read_sid(offset);
-			offset += sid_len;
-			int scids = data[offset] >> 4;
-			int number_of_uas = data[offset] & 0x0F;
-			offset++;
-			for(int i = 0; i < number_of_uas && offset + 2 <= len; i++)
-				offset += 2 + (data[offset + 1] & 0x1F);
+			int scids = data[offset + sid_len] >> 4;
+			int number_of_uas = data[offset + sid_len] & 0x0F;
+			size_t field_len = sid_len + 1;
+			bool complete = true;
+			for(int i = 0; i < number_of_uas && complete; i++) {
+				complete = fits(offset, field_len + 2) && fits(offset, field_len + 2 + (data[offset + field_len + 1] & 0x1F));
+				if(complete)
+					field_len += 2 + (data[offset + field_len + 1] & 0x1F);
+			}
+			if(!complete)
+				break;
+			offset += field_len;
 			Occurrence("0/13", Key(pd, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
 		}
 		break;
@@ -731,28 +810,121 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		}
 		break;
 	case 17:
-		for(size_t offset = 0; offset + 4 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 4))
+				break;
 			uint32_t sid = data[offset] << 8 | data[offset + 1];
-			bool l_flag = data[offset + 2] & 0x20;
-			bool cc_flag = data[offset + 2] & 0x10;
-			offset += 3 + (l_flag ? 1 : 0) + 1 + (cc_flag ? 1 : 0);
+			// b5/b4 are Rfu in EN 300 401 V2; in V1 they were the L and CC flags, adding a byte each
+			size_t field_len = 4 + (data[offset + 2] & 0x20 ? 1 : 0) + (data[offset + 2] & 0x10 ? 1 : 0);
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence("0/17", Key(0, sid), "SId " + Hex(sid, 4));
 		}
 		break;
 	case 18:
-		for(size_t offset = 0; offset + 5 <= len;) {
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 5))
+				break;
 			uint32_t sid = data[offset] << 8 | data[offset + 1];
-			size_t number_of_clusters = data[offset + 4] & 0x1F;
-			offset += 5 + number_of_clusters;
+			// number of clusters: 3 bits after 5 Rfa bits (zero) in EN 300 401 V2, 5 bits in V1 - read
+			// as 5 bits, right for both
+			size_t field_len = 5 + (data[offset + 4] & 0x1F);
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
 			Occurrence("0/18", Key(0, sid), "SId " + Hex(sid, 4));
 		}
 		break;
 	case 20:
-		Occurrence("0/20", 0, "(any)");
+		// service component information: per service component, while signalled
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, sid_len + 1))
+				break;
+			uint32_t sid = read_sid(offset);
+			int scids = data[offset + sid_len] >> 4;
+			bool sc_flag = data[offset + sid_len] & 0x01;
+			// then the SC description (if SC flag), the date-time with the SId and EId flags (3 bytes)
+			size_t flags_end = sid_len + 1 + (sc_flag ? 1 : 0) + 3;
+			if(!fits(offset, flags_end))
+				break;
+			bool sid_flag = data[offset + flags_end - 1] & 0x02;
+			bool eid_flag = data[offset + flags_end - 1] & 0x01;
+			size_t field_len = flags_end + (sid_flag ? sid_len : 0) + (eid_flag ? 2 : 0);
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
+			Occurrence("0/20", Key(pd, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
+		}
 		break;
 	case 25:
-		Occurrence("0/25", 0, "(any)");
+		// OE announcement support: per service
+		for(size_t offset = 0; offset < len;) {
+			if(!fits(offset, 5))
+				break;
+			uint32_t sid = data[offset] << 8 | data[offset + 1];
+			size_t field_len = 5 + ((data[offset + 4] & 0x03) + 1) * 3;	// 1 to 4 targets
+			if(!fits(offset, field_len))
+				break;
+			offset += field_len;
+			Occurrence("0/25", Key(0, sid), "SId " + Hex(sid, 4));
+		}
 		break;
+	}
+}
+
+// the identifier field of a label (FIG 1, FIG 2), as a key and a name; false if truncated
+static bool LabelIdentifier(int ext, const uint8_t *data, size_t len, size_t& id_len, uint64_t& key, std::string& name) {
+	switch(ext) {
+	case 0:
+		id_len = 2;
+		if(len < id_len)
+			return false;
+		key = Key(0, data[0] << 8 | data[1]);
+		name = "Ensemble label, EId " + Hex(data[0] << 8 | data[1], 4);
+		return true;
+	case 1:
+		id_len = 2;
+		if(len < id_len)
+			return false;
+		key = Key(1, data[0] << 8 | data[1]);
+		name = "Service label, SId " + Hex(data[0] << 8 | data[1], 4);
+		return true;
+	case 4:
+	case 6: {
+		// P/D, SCIdS and the SId (16 or 32 bits) - then for FIG x/6 the X-PAD application type
+		if(len < 1)
+			return false;
+		bool pd = data[0] & 0x80;
+		int scids = data[0] & 0x0F;
+		size_t sid_len = pd ? 4 : 2;
+		id_len = 1 + sid_len + (ext == 6 ? 1 : 0);
+		if(len < id_len)
+			return false;
+		uint32_t sid = pd ? (uint32_t) data[1] << 24 | data[2] << 16 | data[3] << 8 | data[4] : (uint32_t) (data[1] << 8 | data[2]);
+		std::string id_name = "SId " + Hex(sid, pd ? 8 : 4) + ", SCIdS " + std::to_string(scids);
+		if(ext == 4) {
+			key = Key(4, sid, (pd ? 0x1000 : 0) | scids << 8);
+			name = "Component label, " + id_name;
+		} else {
+			int type = data[1 + sid_len] & 0x1F;
+			key = Key(6, sid, (pd ? 0x1000 : 0) | scids << 8 | type << 3);
+			name = "X-PAD application label, " + id_name + ", X-PAD type " + std::to_string(type);
+		}
+		return true; }
+	case 5:
+		id_len = 4;
+		if(len < id_len)
+			return false;
+		key = Key(5, (uint32_t) data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3]);
+		name = "Data service label, SId " + Hex((uint32_t) data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3], 8);
+		return true;
+	default:
+		// not defined: one entity per extension
+		id_len = 0;
+		key = Key(ext);
+		name = "Extension " + std::to_string(ext) + " labels";
+		return true;
 	}
 }
 
@@ -766,41 +938,13 @@ void FIGAnalyzer::ProcessFIG1(const uint8_t *data, size_t len) {
 	if(oe)
 		return;
 
+	// the identifier, then the label (16 bytes) and the character flag field (2 bytes)
+	size_t id_len;
+	uint64_t key;
 	std::string name;
-	uint64_t key = 0;
-	switch(ext) {
-	case 0:
-		if(len < 2)
-			return;
-		key = Key(0, data[0] << 8 | data[1]);
-		name = "Ensemble label (EId " + Hex(data[0] << 8 | data[1], 4) + ")";
-		break;
-	case 1:
-		if(len < 2)
-			return;
-		key = Key(1, data[0] << 8 | data[1]);
-		name = "Service label, SId " + Hex(data[0] << 8 | data[1], 4);
-		break;
-	case 4: {
-		if(len < 3)
-			return;
-		bool pd = data[0] & 0x80;
-		int scids = data[0] & 0x0F;
-		uint32_t sid = pd ? (len >= 5 ? (uint32_t) data[1] << 24 | data[2] << 16 | data[3] << 8 | data[4] : 0) : (uint32_t) (data[1] << 8 | data[2]);
-		key = Key(4, sid, scids);
-		name = "Component label, SId " + Hex(sid, pd ? 8 : 4) + ", SCIdS " + std::to_string(scids);
-		break; }
-	case 5: {
-		if(len < 4)
-			return;
-		uint32_t sid = (uint32_t) data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3];
-		key = Key(5, sid);
-		name = "Data service label, SId " + Hex(sid, 8);
-		break; }
-	default:
-		key = Key(ext);
-		name = "FIG 1/" + std::to_string(ext) + " labels";
-		break;
+	if(!LabelIdentifier(ext, data, len, id_len, key, name) || len < id_len + 18) {
+		malformed_fields++;
+		return;
 	}
 	Occurrence("1", key, name);
 }
@@ -811,25 +955,16 @@ void FIGAnalyzer::ProcessFIG2(const uint8_t *data, size_t len) {
 	data++;
 	len--;
 
-	uint32_t id = 0;
-	int id_nibbles = 4;
-	if(ext == 5) {
-		if(len < 4)
-			return;
-		id = (uint32_t) data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3];
-		id_nibbles = 8;
-	} else if(ext == 4) {
-		if(len < 3)
-			return;
-		id = (uint32_t) (data[1] << 8 | data[2]) << 4 | (data[0] & 0x0F);
-		id_nibbles = 5;
-	} else {
-		if(len < 2)
-			return;
-		id = data[0] << 8 | data[1];
-	}
 	// each segment of a label is an entity: all of them have to come round once per second
-	Occurrence("2", Key(ext, id, segment), "FIG 2/" + std::to_string(ext) + " " + Hex(id, id_nibbles) + ", segment " + std::to_string(segment));
+	size_t id_len;
+	uint64_t key;
+	std::string name;
+	if(!LabelIdentifier(ext, data, len, id_len, key, name)) {
+		malformed_fields++;
+		return;
+	}
+	name[0] = (char) tolower(name[0]);
+	Occurrence("2", key | segment, "Extended " + name + ", segment " + std::to_string(segment));
 }
 
 
@@ -858,6 +993,19 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 	entity.gaps.Occurred(now_ms);
 }
 
+// a database key in a continuation (C/N = 1): not a cycle occurrence, but a key never seen with a
+// start of database is a finding (receivers wait for the start of database)
+void FIGAnalyzer::Continuation(const std::string& check_id, uint64_t key, const std::string& name) {
+	std::map<std::string, Check>::iterator it = checks.find(check_id);
+	if(it == checks.end())
+		return;
+	Entity& entity = it->second.entities[key];
+	if(entity.gaps.count == 0 && !entity.continuation) {
+		entity.name = name;
+		entity.continuation = true;
+	}
+}
+
 FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms) {
 	Check& check = checks[check_id];
 	check.events++;
@@ -873,9 +1021,12 @@ FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const st
 	e.nominal_ms = nominal_ms;
 	e.window_ms = window_ms;
 	e.complete = false;
+	e.judged = true;
 	// signalling already in progress when the observation started can't be judged as a burst
-	if(now_ms < 1500)
+	if(now_ms < 1500) {
 		e.note = "already in progress when the observation started";
+		e.judged = false;
+	}
 	events.push_back(e);
 
 	while(events.size() > MAX_EVENTS && events.front().complete)
@@ -885,9 +1036,9 @@ FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const st
 
 void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::string& name) {
 	const Check& check = checks[check_id];
-	uint64_t event_key = std::hash<std::string>()(check_id) ^ key;
+	std::pair<std::string, uint64_t> event_key(check_id, key);
 
-	std::map<uint64_t, Event*>::iterator it = open_cei.find(event_key);
+	std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.find(event_key);
 	Event *event = it != open_cei.end() ? it->second : nullptr;
 	if(!event) {
 		event = &OpenEvent(check_id, name, "CEI (change event indication)", check.burst_window_ms, check.nominal_ms);
@@ -896,20 +1047,27 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 	AddToEvent(*event);
 }
 
-void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw) {
-	Cluster& cluster = clusters[std::hash<std::string>()(fig) ^ key];
+void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag) {
+	Cluster& cluster = clusters[std::make_pair(fig, key)];
 
 	if(asw) {
-		if(!cluster.active || cluster.asw != asw) {
-			// start of an announcement (the ASw flags shall not change during one, other than to end it)
+		// start of an announcement: the ASw flags become non-zero, or the New flag is set again (a
+		// new announcement of the same type(s) right after the previous one); the ASw flags shall not
+		// change during an announcement (TS 103 176 clause 7.2.5) - if they do, it is judged as a new start
+		bool changed = cluster.active && cluster.asw != asw;
+		bool renewed = cluster.active && !changed && new_flag && !cluster.new_flag;
+		if(!cluster.active || changed || renewed) {
 			cluster.active = true;
 			cluster.asw = asw;
 			cluster.start_ms = now_ms;
 			cluster.start_event = &OpenEvent(fig + "s", name, "Announcement start (" + AnnouncementTypeName(asw) + ")", 5000, 100);
+			if(changed)
+				cluster.start_event->note = "ASw flags changed during the announcement (not allowed, TS 103 176 clause 7.2.5)";
 			cluster.end_event = nullptr;
 			// the continuation is measured from scratch for each announcement
 			checks[fig + "c"].entities.erase(key);
 		}
+		cluster.new_flag = new_flag;
 
 		if(cluster.start_event && !cluster.start_event->complete) {
 			AddToEvent(*cluster.start_event);
@@ -927,6 +1085,7 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 		}
 		if(cluster.end_event && !cluster.end_event->complete)
 			AddToEvent(*cluster.end_event);
+		cluster.new_flag = false;
 	}
 }
 
@@ -950,13 +1109,13 @@ void FIGAnalyzer::CloseExpiredEvents() {
 			continue;
 		event.complete = true;
 	}
-	for(std::map<uint64_t, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
+	for(std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
 		if(it->second->complete)
 			it = open_cei.erase(it);
 		else
 			++it;
 	}
-	for(std::pair<const uint64_t, Cluster>& kv : clusters) {
+	for(std::pair<const std::pair<std::string, uint64_t>, Cluster>& kv : clusters) {
 		if(kv.second.start_event && kv.second.start_event->complete)
 			kv.second.start_event = nullptr;
 		if(kv.second.end_event && kv.second.end_event->complete)
@@ -996,7 +1155,7 @@ FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, 
 }
 
 FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) {
-	if(!event.note.empty())
+	if(!event.judged)
 		return FIGVerdict::NONE;
 
 	// the nominal number of repetitions over the window, e.g. 5 for "once per second for 5 seconds"
@@ -1039,12 +1198,13 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 	snapshot.out_of_order = out_of_order;
 	snapshot.discontinuities = discontinuities;
 	snapshot.index_mismatches = index_mismatches;
+	snapshot.malformed_fields = malformed_fields;
 	snapshot.fibs = fibs;
 	snapshot.fib_crc_errors = fib_crc_errors;
 	uint64_t good_fibs = fibs - fib_crc_errors;
 	snapshot.fic_load = good_fibs ? (double) fig_bytes / (good_fibs * 30) : 0;
 	snapshot.services = (int) service_components.size();
-	for(const std::pair<const uint32_t, int>& kv : service_components)
+	for(const std::pair<const uint64_t, int>& kv : service_components)
 		snapshot.components += kv.second;
 
 	std::map<std::string, FIGVerdict> fig_verdicts;
@@ -1089,6 +1249,21 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 				double limit_ms = OKLimit(check.nominal_ms);
 				double verdict_gap_ms = entity.verdict_gap_ms;
 				bool measurable;
+				if(entity.gaps.count == 0) {
+					// a database key seen only in continuations: no start of database since the start of
+					// the observation - judged as the wait for a first occurrence
+					e.since_last_ms = 0;
+					e.state = "no start of database";
+					double wait_ms = MeasureGap(0, now_ms, limit_ms, measurable);
+					e.max_gap_ms = measurable ? wait_ms : 0;
+					if(!measurable)
+						e.unmeasurable++;
+					e.verdict = PeriodicVerdict(e.max_gap_ms, false, check.nominal_ms);
+					c.worst_gap_ms = std::max(c.worst_gap_ms, e.max_gap_ms);
+					c.verdict = c.verdict == FIGVerdict::NONE ? e.verdict : std::max(c.verdict, e.verdict);
+					c.entities.push_back(e);
+					continue;
+				}
 				double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
 				if(measurable) {
 					e.max_gap_ms = std::max(e.max_gap_ms, current_ms);

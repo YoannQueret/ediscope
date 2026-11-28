@@ -870,6 +870,7 @@ void FICDecoder::ProcessFIG0_18(const uint8_t *data, size_t len) {
 			break;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		uint16_t asu_flags = data[offset + 2] << 8 | data[offset + 3];
+		// 3 bits after 5 Rfa bits (zero) in EN 300 401 V2, 5 bits in V1 - read as 5 bits, right for both
 		size_t number_of_clusters = data[offset + 4] & 0x1F;
 		offset += 5;
 		if(offset + number_of_clusters > len)

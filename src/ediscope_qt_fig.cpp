@@ -236,7 +236,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	QHBoxLayout *detail_row = new QHBoxLayout();
 	detail_row->setSpacing(14);
 	detail_stack = new QStackedWidget(detail);
-	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Verdict"}, detail_stack);
+	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Verdict", "State"}, detail_stack);
 	entities_view->horizontalHeaderItem(6)->setToolTip("Intervals not judged: they span missing data (lost frames, FIBs with a CRC error) "
 			"and none of their parts certainly free of it exceeds the limit");
 	entities_view->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -388,14 +388,17 @@ void EDIScopeQtFIGWindow::Refresh() {
 	QString mismatches;
 	if(snapshot.index_mismatches)
 		mismatches = " &nbsp;·&nbsp; FIG 0/0 CIF count mismatches: " + problems(snapshot.index_mismatches);
+	QString malformed;
+	if(snapshot.malformed_fields)
+		malformed = " &nbsp;·&nbsp; Malformed fields: " + problems(snapshot.malformed_fields);
 	summary_label->setText(QString("Observed: <b>%1</b> &nbsp;·&nbsp; Frames: %2 (lost: %3, duplicates: %4, out of order: %5, discontinuities: %6)%7<br>"
-			"FIBs: %8 (CRC errors: %9) &nbsp;·&nbsp; FIC load: %10 % &nbsp;·&nbsp; Services: %11, components: %12")
+			"FIBs: %8 (CRC errors: %9)%13 &nbsp;·&nbsp; FIC load: %10 % &nbsp;·&nbsp; Services: %11, components: %12")
 			.arg(QString::fromStdString(StringTools::MsToTimecode((long int) snapshot.observed_ms)))
 			.arg(snapshot.frames).arg(problems(snapshot.frames_lost)).arg(problems(snapshot.duplicates))
 			.arg(problems(snapshot.out_of_order)).arg(problems(snapshot.discontinuities)).arg(mismatches)
 			.arg(snapshot.fibs).arg(problems(snapshot.fib_crc_errors))
 			.arg(snapshot.fic_load * 100, 0, 'f', 1)
-			.arg(snapshot.services).arg(snapshot.components));
+			.arg(snapshot.services).arg(snapshot.components).arg(malformed));
 
 	// ETSI TS 103 176 clause 4: what the FIC capacity allows
 	QString capacity;
@@ -500,9 +503,10 @@ void EDIScopeQtFIGWindow::RefreshDetail() {
 		SetCell(entities_view, row, 2, e.intervals ? Interval(e.min_gap_ms) : QString(), true);
 		SetCell(entities_view, row, 3, e.intervals ? Interval(e.avg_gap_ms) : QString(), true);
 		SetCell(entities_view, row, 4, Interval(e.max_gap_ms), true);
-		SetCell(entities_view, row, 5, Interval(e.since_last_ms), true);
+		SetCell(entities_view, row, 5, e.count ? Interval(e.since_last_ms) : QString(), true);
 		SetCell(entities_view, row, 6, e.unmeasurable ? QString::number(e.unmeasurable) : QString(), true);
 		SetVerdictCell(entities_view, row, 7, e.verdict);
+		SetCell(entities_view, row, 8, QString::fromStdString(e.state));
 	}
 	entities_view->clearSelection();
 	for(int row = 0; row < entities_view->rowCount(); row++)

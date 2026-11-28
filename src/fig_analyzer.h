@@ -100,6 +100,7 @@ struct FIG_ANALYSIS_ENTITY {
 	double max_gap_ms;		// largest interval measured, including the current one (since_last_ms)
 	uint64_t unmeasurable;	// intervals not measurable (spanning missing data), including the current one
 	FIGVerdict verdict;
+	std::string state;		// e.g. "no start of database"
 	FIGHistogram histogram;	// of the completed intervals (not the current one)
 };
 
@@ -151,6 +152,7 @@ struct FIG_ANALYSIS_SNAPSHOT {
 	uint64_t out_of_order = 0;	// dropped
 	uint64_t discontinuities = 0;	// lost frames, reconnections, jumps of the frame index
 	uint64_t index_mismatches = 0;	// FIG 0/0 CIF count not matching the frame index
+	uint64_t malformed_fields = 0;	// fields cut short by the end of their FIG (not counted)
 	uint64_t fibs = 0;
 	uint64_t fib_crc_errors = 0;
 	double fic_load = 0;		// share of the FIB bytes carrying FIGs (vs. padding)
@@ -172,6 +174,7 @@ private:
 		FIGGapStats gaps;
 		double verdict_gap_ms = 0;	// largest interval for the verdict (reconfiguration allowance applied)
 		FIGHistogram histogram;
+		bool continuation = false;	// database key seen in a continuation (C/N = 1)
 	};
 
 	struct Check {
@@ -206,6 +209,7 @@ private:
 		FIGGapStats gaps;
 		FIGHistogram histogram;
 		bool complete;
+		bool judged;		// false: can't be judged (see note)
 		std::string note;
 	};
 
@@ -213,6 +217,7 @@ private:
 	struct Cluster {
 		bool active = false;
 		uint16_t asw = 0;
+		bool new_flag = false;	// of the last occurrence
 		double start_ms = 0;	// of the current announcement
 		Event *start_event = nullptr;	// while its burst window is open
 		Event *end_event = nullptr;
@@ -250,6 +255,7 @@ private:
 	uint64_t out_of_order;
 	uint64_t discontinuities;
 	uint64_t index_mismatches;
+	uint64_t malformed_fields;
 	std::deque<MissingRange> missing;
 	double missing_pruned_until_ms;	// missing data before this time is no longer known
 	uint64_t fibs;
@@ -258,15 +264,16 @@ private:
 	std::map<std::string, Fig> figs;		// "FIG 0/1" -> stats
 	std::map<std::string, Check> checks;	// check id -> check
 	std::deque<Event> events;				// oldest first
-	std::map<uint64_t, Event*> open_cei;	// (check, key) -> its open CEI event
-	std::map<uint64_t, Cluster> clusters;	// (FIG, cluster) -> state
-	std::map<uint32_t, int> service_components;	// SId -> number of components (FIG 0/2)
+	std::map<std::pair<std::string, uint64_t>, Event*> open_cei;	// (check, key) -> its open CEI event
+	std::map<std::pair<std::string, uint64_t>, Cluster> clusters;	// (FIG, entity) -> state
+	std::map<uint64_t, int> service_components;	// (P/D, SId) -> number of components (FIG 0/2)
 
 	void InitChecks();
 	void AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms = 0);
 	void Occurrence(const std::string& check_id, uint64_t key, const std::string& name);
+	void Continuation(const std::string& check_id, uint64_t key, const std::string& name);
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
-	void Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw);
+	void Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag);
 	Event& OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms);
 	void AddToEvent(Event& event);
 	void CloseExpiredEvents();
