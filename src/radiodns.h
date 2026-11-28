@@ -88,7 +88,7 @@ struct RDNS_RESULT {
 	std::string srv_target;
 	int srv_port;
 
-	RDNS_STAGE http;	// HTTP GET http://<srv_target>:<srv_port>/radiodns/spi/3.1/SI.xml
+	RDNS_STAGE http;	// HTTP GET http://<srv_target>:<srv_port>/radiodns/spi/3.1/SI.xml (redirects followed)
 	int http_status;
 	std::string http_content_type;
 	std::string si_xml;
@@ -153,8 +153,9 @@ public:
 	static bool FetchLogo(RDNS_XML_LOGO& logo);
 
 	// a plain HTTP(S) GET of a URL (no certificate validation, see HttpsGet) - also used by the
-	// new version check
-	static bool HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error);
+	// new version check. Redirects (301, 302, 303, 307, 308) are followed, up to 5 - servers
+	// commonly redirect http:// to https://; final_url (if given) gets the URL finally fetched
+	static bool HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url = nullptr);
 
 private:
 	static bool QueryCNAME(const std::string& fqdn, std::string& target, std::string& error);
@@ -165,15 +166,15 @@ private:
 	static int ConnectTCP(const std::string& host, int port, std::string& error);
 
 	// shared response parsing (status line, headers, chunked/Content-Length body) for whatever
-	// HttpGet()/HttpsGet() already read off the wire
-	static bool ParseHttpResponse(const std::string& response, int& status, std::string& content_type, std::string& body, std::string& error);
+	// HttpGet()/HttpsGet() already read off the wire - location gets the Location header (redirects)
+	static bool ParseHttpResponse(const std::string& response, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error);
 
-	static bool HttpGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& error);
+	static bool HttpGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error);
 
 	// same as HttpGet(), over TLS (SNI is set, but the server's certificate is NOT validated -
 	// this is a diagnostic tool fetching publicly-served SI.xml/logo assets, not a security
 	// boundary, and shipping a CA trust store/verification policy is out of scope)
-	static bool HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& error);
+	static bool HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error);
 };
 
 #endif /* RADIODNS_H_ */

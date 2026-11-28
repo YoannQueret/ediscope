@@ -56,6 +56,7 @@
 static const int DNS_PACKET_BUF_SIZE = NS_PACKETSZ * 4;
 #endif
 static const int HTTP_TIMEOUT_S = 5;
+static const int HTTP_MAX_REDIRECTS = 5;
 
 
 std::string RadioDNSResolver::DeriveGCC(int ecc, uint32_t sid, bool sid_32bit) {
@@ -396,7 +397,7 @@ int RadioDNSResolver::ConnectTCP(const std::string& host, int port, std::string&
 }
 #endif
 
-bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& status, std::string& content_type, std::string& body, std::string& error) {
+bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error) {
 	if(response.empty()) {
 		error = "no response from server (timeout?)";
 		return false;
@@ -445,6 +446,8 @@ bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& statu
 
 		if(key == "content-type")
 			content_type = value;
+		else if(key == "location")
+			location = value;
 		else if(key == "content-length")
 			content_length = atol(value.c_str());
 		else if(key == "transfer-encoding" && value.find("chunked") != std::string::npos)
@@ -481,7 +484,7 @@ bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& statu
 	return true;
 }
 
-bool RadioDNSResolver::HttpGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& error) {
+bool RadioDNSResolver::HttpGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error) {
 	int fd = ConnectTCP(host, port, error);
 	if(fd < 0)
 		return false;
@@ -506,10 +509,10 @@ bool RadioDNSResolver::HttpGet(const std::string& host, int port, const std::str
 		response.append(buf, n);
 	close(fd);
 
-	return ParseHttpResponse(response, status, content_type, body, error);
+	return ParseHttpResponse(response, status, content_type, body, location, error);
 }
 
-bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& error) {
+bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error) {
 	int fd = ConnectTCP(host, port, error);
 	if(fd < 0)
 		return false;
@@ -564,48 +567,75 @@ bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::st
 	if(!ok)
 		return false;
 
-	return ParseHttpResponse(response, status, content_type, body, error);
+	return ParseHttpResponse(response, status, content_type, body, location, error);
 }
 
-bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error) {
+bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url) {
 	static const std::string PREFIX_HTTP = "http://";
 	static const std::string PREFIX_HTTPS = "https://";
 
-	bool is_https;
-	std::string rest;
-	int default_port;
-	if(url.compare(0, PREFIX_HTTPS.size(), PREFIX_HTTPS) == 0) {
-		is_https = true;
-		rest = url.substr(PREFIX_HTTPS.size());
-		default_port = 443;
-	} else if(url.compare(0, PREFIX_HTTP.size(), PREFIX_HTTP) == 0) {
-		is_https = false;
-		rest = url.substr(PREFIX_HTTP.size());
-		default_port = 80;
-	} else {
-		error = "unsupported URL scheme";
-		return false;
+	std::string current_url = url;
+	for(int redirects = 0;; redirects++) {
+		bool is_https;
+		std::string rest;
+		int default_port;
+		if(current_url.compare(0, PREFIX_HTTPS.size(), PREFIX_HTTPS) == 0) {
+			is_https = true;
+			rest = current_url.substr(PREFIX_HTTPS.size());
+			default_port = 443;
+		} else if(current_url.compare(0, PREFIX_HTTP.size(), PREFIX_HTTP) == 0) {
+			is_https = false;
+			rest = current_url.substr(PREFIX_HTTP.size());
+			default_port = 80;
+		} else {
+			error = "unsupported URL scheme in '" + current_url + "'";
+			return false;
+		}
+
+		size_t slash = rest.find('/');
+		std::string host_port = slash == std::string::npos ? rest : rest.substr(0, slash);
+		std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
+
+		std::string host = host_port;
+		int port = default_port;
+		size_t colon = host_port.find(':');
+		if(colon != std::string::npos) {
+			host = host_port.substr(0, colon);
+			port = atoi(host_port.substr(colon + 1).c_str());
+		}
+
+		if(host.empty() || port <= 0) {
+			error = "malformed URL '" + current_url + "'";
+			return false;
+		}
+
+		std::string location;
+		content_type.clear();
+		body.clear();
+		bool ok = is_https ? HttpsGet(host, port, path, status, content_type, body, location, error) :
+				HttpGet(host, port, path, status, content_type, body, location, error);
+		if(final_url)
+			*final_url = current_url;
+		bool redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+		if(!ok || !redirect || location.empty())
+			return ok;
+
+		if(redirects == HTTP_MAX_REDIRECTS) {
+			error = "too many redirects (more than " + std::to_string(HTTP_MAX_REDIRECTS) + ")";
+			return false;
+		}
+
+		// the Location: absolute, scheme-relative ("//host/path"), absolute path or relative path
+		std::string scheme = is_https ? PREFIX_HTTPS : PREFIX_HTTP;
+		if(location.compare(0, PREFIX_HTTP.size(), PREFIX_HTTP) == 0 || location.compare(0, PREFIX_HTTPS.size(), PREFIX_HTTPS) == 0)
+			current_url = location;
+		else if(location.compare(0, 2, "//") == 0)
+			current_url = scheme.substr(0, scheme.size() - 2) + location;
+		else if(location[0] == '/')
+			current_url = scheme + host_port + location;
+		else
+			current_url = scheme + host_port + path.substr(0, path.rfind('/') + 1) + location;
 	}
-
-	size_t slash = rest.find('/');
-	std::string host_port = slash == std::string::npos ? rest : rest.substr(0, slash);
-	std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
-
-	std::string host = host_port;
-	int port = default_port;
-	size_t colon = host_port.find(':');
-	if(colon != std::string::npos) {
-		host = host_port.substr(0, colon);
-		port = atoi(host_port.substr(colon + 1).c_str());
-	}
-
-	if(host.empty() || port <= 0) {
-		error = "malformed URL '" + url + "'";
-		return false;
-	}
-
-	return is_https ? HttpsGet(host, port, path, status, content_type, body, error) :
-			HttpGet(host, port, path, status, content_type, body, error);
 }
 
 namespace {
@@ -724,16 +754,22 @@ RDNS_RESULT RadioDNSResolver::Resolve(int ecc, int eid, uint32_t sid, bool sid_3
 		return result;
 
 	result.http.attempted = true;
-	// path per RadioDNS's "HOWTO - Make an SI file accessible to RadioDNS Hybrid Radio Devices"
-	bool http_exchange_ok = HttpGet(result.srv_target, result.srv_port, "/radiodns/spi/3.1/SI.xml", result.http_status, result.http_content_type, result.si_xml, result.http.detail);
+	// path per RadioDNS's "HOWTO - Make an SI file accessible to RadioDNS Hybrid Radio Devices" -
+	// redirects followed (e.g. to https://, as some providers do)
+	std::string si_url = "http://" + result.srv_target + ":" + std::to_string(result.srv_port) + "/radiodns/spi/3.1/SI.xml";
+	std::string si_final_url;
+	bool http_exchange_ok = HttpGetUrl(si_url, result.http_status, result.http_content_type, result.si_xml, result.http.detail, &si_final_url);
+	std::string redirected = si_final_url != si_url ? ", redirected to " + si_final_url : "";
 	if(http_exchange_ok && result.http_status == 200) {
 		result.http.success = true;
-		result.http.detail = "HTTP 200 OK, " + std::to_string(result.si_xml.size()) + " bytes (" + result.http_content_type + ")";
+		result.http.detail = "HTTP 200 OK, " + std::to_string(result.si_xml.size()) + " bytes (" + result.http_content_type + ")" + redirected;
 	} else if(http_exchange_ok) {
 		result.http.success = false;
-		result.http.detail = "HTTP " + std::to_string(result.http_status) + " (expected 200)";
+		result.http.detail = "HTTP " + std::to_string(result.http_status) + " (expected 200)" + redirected;
+	} else if(!redirected.empty()) {
+		result.http.detail += redirected;
 	}
-	// else: result.http.detail was already set by HttpGet() to the connection/protocol error
+	// else: result.http.detail was already set by HttpGetUrl() to the connection/protocol error
 
 	if(result.http.success) {
 		std::string own_bearer_uri = BuildDABBearerURI(result.gcc, eid, sid, sid_32bit, scids);
