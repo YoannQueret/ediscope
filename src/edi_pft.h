@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <vector>
 
@@ -67,6 +68,10 @@ private:
 	};
 
 	std::map<uint16_t, PseqState> pseqs;
+	// the Pseqs completed lately: with FEC, a packet is rebuilt before all its fragments are in -
+	// the remaining ones must not start a new (never completing) state; and a duplicated
+	// fragment/datagram must not deliver the packet a second time
+	std::deque<uint16_t> completed_pseqs;
 	void *rs_handle;
 
 	bool ReassembleFEC(const PseqState& state, std::vector<uint8_t>& out_af_packet);

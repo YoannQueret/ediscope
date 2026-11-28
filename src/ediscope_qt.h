@@ -423,8 +423,9 @@ private:
 	void EnsembleAudioSpectrum(const AUDIO_SPECTRUM& audio_spectrum) override;
 	void EnsembleAudioStereo(const AUDIO_STEREO_FRAME& stereo) override;
 	void EnsembleEDITiming(const EDI_TIMING& timing) override;
-	void EnsembleProcessFIC(const uint8_t *data, size_t len) override {
-		fic_decoder->Process(data, len);
+	void EnsembleProcessFIC(const uint8_t *data, size_t len) override {fic_decoder->Process(data, len);}
+	// the FIG analysis: every FIC on reception (see EnsemblePlayerObserver::EnsembleAnalyzeFIC)
+	void EnsembleAnalyzeFIC(const uint8_t *data, size_t len, const ENSEMBLE_FRAME_INFO& /*info*/) override {
 		if(fig_analysis_running)
 			fig_analyzer.ProcessFIC(data, len);
 	}

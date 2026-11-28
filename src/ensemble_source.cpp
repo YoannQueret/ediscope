@@ -227,6 +227,13 @@ int EnsembleSource::ReadLoop() {
 		perror("EnsembleSource: error setting socket flags");
 		return 1;
 	}
+
+	// a live input (socket, pipe, ...): unbuffered, so that each fread() returns at once what has
+	// arrived - buffered, bytes read ahead could wait in the stdio buffer while select() waits for the
+	// descriptor, delaying frames (and the FIG analysis timing) until the next data arrives
+	struct stat input_stat;
+	if(fstat(file_no, &input_stat) == 0 && !S_ISREG(input_stat.st_mode))
+		setvbuf(input_file, nullptr, _IONBF, 0);
 #endif
 
 	// a connection lost in the middle of a frame leaves the buffer sized for that frame: start the
@@ -268,7 +275,12 @@ int EnsembleSource::ReadLoop() {
 		if(!(ready_fds && FD_ISSET(file_no, &fds)))
 			continue;
 
+		clearerr(input_file);
+		errno = 0;
 		size_t bytes = fread(&ensemble_frame[filled], 1, ensemble_frame.size() - filled, input_file);
+		// nothing (yet) on the non-blocking descriptor: not an error
+		if(bytes == 0 && !feof(input_file) && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+			continue;
 #endif
 
 		if(bytes > 0) {
@@ -320,7 +332,17 @@ int EnsembleSource::ReadLoop() {
 				sync_skipped = 0;
 			}
 
-			if(CheckFrameCompleted(*matched_sync_magic)) {
+			bool frame_completed = CheckFrameCompleted(*matched_sync_magic);
+			if(frame_invalid) {
+				// a false sync: look for the next one, one byte further
+				frame_invalid = false;
+				ensemble_frame.resize(initial_frame_size);
+				memmove(&ensemble_frame[0], &ensemble_frame[1], filled - 1);
+				filled--;
+				sync_skipped++;
+				continue;
+			}
+			if(frame_completed) {
 				ensemble_frames_count++;
 
 				// if present, update progress every 500ms

@@ -243,6 +243,11 @@ void EnsemblePlayer::ProcessFIC(const uint8_t *data, size_t len) {
 		observer->EnsembleProcessFIC(data, len);
 }
 
+void EnsemblePlayer::AnalyzeFIC(const uint8_t *data, size_t len, const ENSEMBLE_FRAME_INFO& info) {
+	if(reporting_enabled && observer)
+		observer->EnsembleAnalyzeFIC(data, len, info);
+}
+
 void EnsemblePlayer::ProcessMNSC(int fp, const uint8_t *mnsc) {
 	if(reporting_enabled && observer)
 		observer->EnsembleProcessMNSC(fp, mnsc);

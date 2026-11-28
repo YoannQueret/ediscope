@@ -18,17 +18,29 @@
 
 #include "edi_source.h"
 
+#include <algorithm>
+
 
 // --- EDISource -----------------------------------------------------------------
 bool EDISource::CheckFrameCompleted(const SYNC_MAGIC& matched_sync_magic) {
 	if(ensemble_frame.size() == 8) {
 		// 1. header only (to retrieve payload len)
+		// lengths read as unsigned 32-bit values, and only plausible ones accepted - anything else is
+		// a false sync (an int-based read used to sign-extend, asking for a huge buffer)
 		if(matched_sync_magic.name == "AF") {
-			size_t len = ensemble_frame[2] << 24 | ensemble_frame[3] << 16 | ensemble_frame[4] << 8 | ensemble_frame[5];
-			ensemble_frame.resize(10 + len + 2);
+			uint32_t len = AFPacketLen(&ensemble_frame[0]);
+			if(len < 8 || len > AF_PACKET_MAX_LEN) {
+				frame_invalid = true;
+				return false;
+			}
+			ensemble_frame.resize(10 + (size_t) len + 2);
 		} else {
-			size_t len = ensemble_frame[4] << 24 | ensemble_frame[5] << 16 | ensemble_frame[6] << 8 | ensemble_frame[7];
-			ensemble_frame.resize(4 + 4 + len / 8);
+			uint32_t len_bits = (uint32_t) ensemble_frame[4] << 24 | (uint32_t) ensemble_frame[5] << 16 | (uint32_t) ensemble_frame[6] << 8 | ensemble_frame[7];
+			if(len_bits % 8 || len_bits / 8 > AF_PACKET_MAX_LEN + 1024) {
+				frame_invalid = true;
+				return false;
+			}
+			ensemble_frame.resize(4 + 4 + len_bits / 8);
 		}
 		return false;
 	} else {
@@ -45,24 +57,34 @@ void EDISource::ProcessCompletedFrame(const SYNC_MAGIC& matched_sync_magic) {
 	}
 
 	if(matched_sync_magic.name == "AF") {
-		// forward to player
+		// forward to player (complete by construction: read up to its own LEN)
 		observer->EnsembleProcessFrame(&ensemble_frame[0]);
 	} else {
-		// parse TAG packet for TAG items (skipping any TAG packet padding)
+		// parse TAG packet for TAG items (skipping any TAG packet padding) - each one checked to fit
+		// in what is left of the packet
+		size_t payload_len = ensemble_frame.size() - 8;
 		size_t tag_item_len_bytes;
-		for(size_t i = 0; i < ensemble_frame.size() - 8; i += tag_item_len_bytes) {
+		for(size_t i = 0; i + 8 <= payload_len; i += tag_item_len_bytes) {
 			const uint8_t* tag_item = &ensemble_frame[8 + i];
 
 			std::string tag_name((const char*) tag_item, 4);
-			size_t tag_len = tag_item[4] << 24 | tag_item[5] << 16 | tag_item[6] << 8 | tag_item[7];
+			uint32_t tag_len = (uint32_t) tag_item[4] << 24 | (uint32_t) tag_item[5] << 16 | (uint32_t) tag_item[6] << 8 | tag_item[7];
 			const uint8_t* tag_value = tag_item + 8;
 
-			tag_item_len_bytes = 4 + 4 + (tag_len + 7) / 8;
+			tag_item_len_bytes = 4 + 4 + ((size_t) tag_len + 7) / 8;
+			if(tag_item_len_bytes > payload_len - i) {
+				fprintf(stderr, "EDISource: ignored TAG item '%s' running past its TAG packet\n", tag_name.c_str());
+				break;
+			}
 
 			// AF Packet/PFT Fragment
 			if(tag_name == "afpf") {
-				// forward to player
-				observer->EnsembleProcessFrame(tag_value);
+				// forward to player - only a complete AF packet (a PFT fragment isn't supported here)
+				size_t available = tag_item_len_bytes - 8;
+				if(available >= 12 && IsCompleteAFPacket(tag_value, std::min(available, 10 + (size_t) AFPacketLen(tag_value) + 2)))
+					observer->EnsembleProcessFrame(tag_value);
+				else
+					fprintf(stderr, "EDISource: ignored 'afpf' TAG item without a complete AF packet\n");
 
 				continue;
 			}
@@ -71,7 +93,7 @@ void EDISource::ProcessCompletedFrame(const SYNC_MAGIC& matched_sync_magic) {
 			if(tag_name == "time")
 				continue;
 
-			fprintf(stderr, "EDISource: ignored unsupported TAG item '%s' (%zu bits)\n", tag_name.c_str(), tag_len);
+			fprintf(stderr, "EDISource: ignored unsupported TAG item '%s' (%u bits)\n", tag_name.c_str(), tag_len);
 		}
 	}
 }

@@ -25,12 +25,12 @@
 // --- ETIPlayer -----------------------------------------------------------------
 class ETIPlayer : public EnsemblePlayer {
 private:
-	uint32_t prev_fsync;
+	int prev_fct;	// FCT of the last frame accepted: a frame with the same one is a duplicate
 
 	void DecodeFrame(const uint8_t *eti_frame);
 public:
 	ETIPlayer(AudioOutputType audio_output_type, bool disable_int_catch_up, EnsemblePlayerObserver *observer)
-		: EnsemblePlayer(audio_output_type, disable_int_catch_up, observer), prev_fsync(0) {}
+		: EnsemblePlayer(audio_output_type, disable_int_catch_up, observer), prev_fct(-1) {}
 	~ETIPlayer() {}
 };
 

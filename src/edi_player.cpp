@@ -84,8 +84,8 @@ void EDIPlayer::DecodeFrame(const uint8_t *edi_frame) {
 		return;
 	}
 
-	// LEN
-	size_t len = edi_frame[2] << 24 | edi_frame[3] << 16 | edi_frame[4] << 8 | edi_frame[5];
+	// LEN (the sources only hand over packets of exactly 10 + LEN + 2 bytes, see IsCompleteAFPacket)
+	size_t len = (uint32_t) edi_frame[2] << 24 | (uint32_t) edi_frame[3] << 16 | (uint32_t) edi_frame[4] << 8 | edi_frame[5];
 
 	// CF
 	bool cf = edi_frame[8] & 0x80;
@@ -132,35 +132,54 @@ void EDIPlayer::DecodeFrame(const uint8_t *edi_frame) {
 	bool has_time = false;
 	int fct = -1;
 
-	// playing a file: its timestamps are ignored altogether - the frame is queued without one (so
-	// it's played right away) and nothing is reported, so ProcessFrame keeps pacing at 24 ms
+	// the "deti" TAG item (the first one): its FIC is reported for the FIG analysis right away, on
+	// reception (whatever its STAT, and whether or not the frame is played later); a file's
+	// timestamps are ignored altogether - the frame is then queued without one (so it's played right
+	// away) and nothing is reported, so ProcessFrame keeps pacing at 24 ms. Every TAG item is checked
+	// to fit in the packet
 	size_t tag_item_len_bytes;
-	for(size_t i = 0; !ignore_timestamps && i < len - 8; i += tag_item_len_bytes) {
+	for(size_t i = 0; len >= 8 && i + 8 <= len; i += tag_item_len_bytes) {
 		const uint8_t* tag_item = edi_frame + 10 + i;
 
 		std::string tag_name((const char*) tag_item, 4);
-		size_t tag_len = tag_item[4] << 24 | tag_item[5] << 16 | tag_item[6] << 8 | tag_item[7];
+		uint32_t tag_len = (uint32_t) tag_item[4] << 24 | (uint32_t) tag_item[5] << 16 | (uint32_t) tag_item[6] << 8 | tag_item[7];
 		const uint8_t* tag_value = tag_item + 8;
 
-		tag_item_len_bytes = 4 + 4 + (tag_len + 7) / 8;
+		tag_item_len_bytes = 4 + 4 + ((size_t) tag_len + 7) / 8;
+		if(tag_item_len_bytes > len - i)
+			break;	// malformed - left to the full pass below, which reports it
 
 		if(tag_name != "deti")
 			continue;
+		if(tag_item_len_bytes - 8 < 6)
+			break;	// malformed - same
 
 		bool atstf = tag_value[0] & 0x80;
 		bool ficf = tag_value[0] & 0x40;
 		bool rfudf = tag_value[0] & 0x20;
 
-		if(!(tag_value[2] == 0xFF || tag_value[2] == 0xF0))
-			break;	// invalid STAT - leave entirely to the full pass below
-
-		fct = tag_value[1];
-
 		int mid = tag_value[3] >> 6;
 		size_t fic_len = ficf ? (mid == 3 ? 128 : 96) : 0;
 		size_t tag_len_bytes_calced = 2 + 4 + (atstf ? 8 : 0) + fic_len + (rfudf ? 3 : 0);
 		if(tag_len != tag_len_bytes_calced * 8)
-			break;	// malformed - same, leave to the full pass
+			break;	// malformed - same
+
+		if(fic_len) {
+			ENSEMBLE_FRAME_INFO info;
+			int fcth = tag_value[0] & 0x1F;
+			info.fct = tag_value[1];
+			info.dlfc = fcth < 20 && info.fct < 250 ? fcth * 250 + info.fct : -1;
+			info.fp = (tag_value[3] >> 3) & 0x07;
+			AnalyzeFIC(tag_value + 2 + 4 + (atstf ? 8 : 0), fic_len, info);
+		}
+
+		if(ignore_timestamps)
+			break;
+
+		if(!(tag_value[2] == 0xFF || tag_value[2] == 0xF0))
+			break;	// invalid STAT - leave entirely to the full pass below
+
+		fct = tag_value[1];
 
 		if(!atstf)
 			break;	// no timestamp carried - play back immediately, as always
@@ -273,18 +292,23 @@ void EDIPlayer::PlaybackThreadMain() {
 }
 
 void EDIPlayer::PlaybackFrame(const uint8_t *edi_frame) {
-	size_t len = edi_frame[2] << 24 | edi_frame[3] << 16 | edi_frame[4] << 8 | edi_frame[5];
+	size_t len = (uint32_t) edi_frame[2] << 24 | (uint32_t) edi_frame[3] << 16 | (uint32_t) edi_frame[4] << 8 | edi_frame[5];
 
-	// parse TAG packet for TAG items (skipping any TAG packet padding)
+	// parse TAG packet for TAG items (skipping any TAG packet padding) - each one checked to fit in
+	// the packet
 	size_t tag_item_len_bytes;
-	for(size_t i = 0; i < len - 8; i += tag_item_len_bytes) {
+	for(size_t i = 0; len >= 8 && i + 8 <= len; i += tag_item_len_bytes) {
 		const uint8_t* tag_item = edi_frame + 10 + i;
 
 		std::string tag_name((const char*) tag_item, 4);
-		size_t tag_len = tag_item[4] << 24 | tag_item[5] << 16 | tag_item[6] << 8 | tag_item[7];
+		size_t tag_len = (uint32_t) tag_item[4] << 24 | (uint32_t) tag_item[5] << 16 | (uint32_t) tag_item[6] << 8 | tag_item[7];
 		const uint8_t* tag_value = tag_item + 8;
 
 		tag_item_len_bytes = 4 + 4 + (tag_len + 7) / 8;
+		if(tag_item_len_bytes > len - i) {
+			fprintf(stderr, "EDIPlayer: ignored TAG item '%s' running past its AF packet\n", tag_name.c_str());
+			break;
+		}
 
 		// protocol type and revision
 		if(tag_name == "*ptr") {

@@ -92,7 +92,16 @@ PFTReassembler::~PFTReassembler() {
 		free_rs_char(rs_handle);
 }
 
+// how many completed Pseqs are remembered (see completed_pseqs), and how far behind the newest Pseq an
+// incomplete one may fall before being given up - both a few hundred ms worth of AF packets
+static const size_t COMPLETED_KEPT = 64;
+static const uint16_t PENDING_WINDOW = 32;
+
 bool PFTReassembler::PushFragment(const PFTFragment& frag, std::vector<uint8_t>& out_af_packet) {
+	// a fragment of a packet already delivered: a remaining FEC fragment, or a duplicate
+	if(std::find(completed_pseqs.begin(), completed_pseqs.end(), frag.pseq) != completed_pseqs.end())
+		return false;
+
 	std::map<uint16_t, PseqState>::iterator it = pseqs.find(frag.pseq);
 	if(it != pseqs.end()) {
 		PseqState& existing = it->second;
@@ -133,10 +142,13 @@ bool PFTReassembler::PushFragment(const PFTFragment& frag, std::vector<uint8_t>&
 		completed = ReassembleFEC(state, out_af_packet);
 	}
 
-	if(completed)
+	if(completed) {
 		pseqs.erase(it);
-	else
-		Prune(frag.pseq);
+		completed_pseqs.push_back(frag.pseq);
+		if(completed_pseqs.size() > COMPLETED_KEPT)
+			completed_pseqs.pop_front();
+	}
+	Prune(frag.pseq);
 
 	return completed;
 }
@@ -208,15 +220,23 @@ bool PFTReassembler::ReassembleFEC(const PseqState& state, std::vector<uint8_t>&
 }
 
 void PFTReassembler::Prune(uint16_t current_pseq) {
-	const size_t max_pending = 16;
-	if(pseqs.size() <= max_pending)
-		return;
-
-	// bound memory under sustained loss/garbage by dropping everything but the Pseq just touched
+	// give up the incomplete packets fallen too far behind the newest one (modulo 2^16) - their
+	// missing fragments won't come any more; the packets still in the window keep being assembled,
+	// even when the sender interleaves the fragments of several packets
 	for(std::map<uint16_t, PseqState>::iterator it = pseqs.begin(); it != pseqs.end();) {
-		if(it->first != current_pseq)
+		uint16_t behind = (uint16_t) (current_pseq - it->first);
+		if(behind > PENDING_WINDOW && behind < 0x8000)
 			it = pseqs.erase(it);
 		else
 			++it;
+	}
+
+	// and, whatever the Pseqs (e.g. garbage), never more than a bounded number of them
+	while(pseqs.size() > 2 * PENDING_WINDOW) {
+		std::map<uint16_t, PseqState>::iterator oldest = pseqs.begin();
+		for(std::map<uint16_t, PseqState>::iterator it = pseqs.begin(); it != pseqs.end(); ++it)
+			if((uint16_t) (current_pseq - it->first) > (uint16_t) (current_pseq - oldest->first))
+				oldest = it;
+		pseqs.erase(oldest);
 	}
 }

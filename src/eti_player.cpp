@@ -21,18 +21,11 @@
 
 // --- ETIPlayer -----------------------------------------------------------------
 void ETIPlayer::DecodeFrame(const uint8_t *eti_frame) {
-	// FSYNC
+	// FSYNC - either value (they alternate; a duplicate is told by its FCT below, so that a single
+	// missing frame doesn't get the next one rejected too)
 	uint32_t fsync = eti_frame[1] << 16 | eti_frame[2] << 8 | eti_frame[3];
-	if((fsync != 0x073AB6 && fsync != 0xF8C549) || fsync == prev_fsync) {
+	if(fsync != 0x073AB6 && fsync != 0xF8C549) {
 		fprintf(stderr, "ETIPlayer: ignored ETI frame with FSYNC = 0x%06X\n", fsync);
-		return;
-	}
-	prev_fsync = fsync;
-
-	// ERR - error level 0 (0xFF) or 1 (0xF0: errors that can be ignored), as EDIPlayer accepts
-	// for the EDI STAT (which ERR is recorded from, when an EDI source is recorded as ETI)
-	if(eti_frame[0] != 0xFF && eti_frame[0] != 0xF0) {
-		fprintf(stderr, "ETIPlayer: ignored ETI frame with ERR = 0x%02X\n", eti_frame[0]);
 		return;
 	}
 
@@ -56,6 +49,37 @@ void ETIPlayer::DecodeFrame(const uint8_t *eti_frame) {
 	}
 
 	int ficl = ficf ? (mid == 3 ? 32 : 24) : 0;
+
+	// FL (words of STC, EOH and MST): the MST must hold at least the FIC, and the frame - up to the
+	// MST CRC in the EOF - must fit in the 6144 bytes
+	if(fl < nst + 1 + ficl || 8 + (size_t) fl * 4 + 2 > 6144) {
+		fprintf(stderr, "ETIPlayer: ignored ETI frame with FL = %d (NST = %d)\n", fl, nst);
+		return;
+	}
+
+	// a duplicate (same FCT as the previous frame)
+	int fct = eti_frame[4];
+	if(fct == prev_fct) {
+		fprintf(stderr, "ETIPlayer: ignored duplicate ETI frame (FCT = %d)\n", fct);
+		return;
+	}
+	prev_fct = fct;
+
+	// the FIC, for the FIG analysis: on reception, whatever ERR and the MST CRC (each FIB has its own
+	// CRC)
+	if(ficl) {
+		ENSEMBLE_FRAME_INFO info;
+		info.fct = fct;
+		info.fp = eti_frame[6] >> 5;
+		AnalyzeFIC(eti_frame + 4 + 4 + nst * 4 + 4, ficl * 4, info);
+	}
+
+	// ERR - error level 0 (0xFF) or 1 (0xF0: errors that can be ignored), as EDIPlayer accepts
+	// for the EDI STAT (which ERR is recorded from, when an EDI source is recorded as ETI)
+	if(eti_frame[0] != 0xFF && eti_frame[0] != 0xF0) {
+		fprintf(stderr, "ETIPlayer: ignored ETI frame with ERR = 0x%02X\n", eti_frame[0]);
+		return;
+	}
 
 	int subch_bytes = 0;
 	int subch_offset = 4 + 4 + nst * 4 + 4;
@@ -84,6 +108,7 @@ void ETIPlayer::DecodeFrame(const uint8_t *eti_frame) {
 	// service is currently selected, so that independent data_sinks (e.g. SPI) below keep
 	// receiving bytes no matter what - or whether anything - is being listened to
 	int cur_offset = subch_offset;
+	int mst_end = 4 + 4 + nst * 4 + 4 + (fl - nst - 1) * 4;
 
 	{
 		std::lock_guard<std::mutex> data_lock(data_sinks_mutex);
@@ -92,6 +117,12 @@ void ETIPlayer::DecodeFrame(const uint8_t *eti_frame) {
 			int scid = (eti_frame[8 + i*4] & 0xFC) >> 2;
 			int stl = (eti_frame[8 + i*4 + 2] & 0x03) << 8 | eti_frame[8 + i*4 + 3];
 			int bytes = stl * 8;
+
+			// the sub-channels must fit in the MST
+			if(cur_offset + bytes > mst_end) {
+				fprintf(stderr, "ETIPlayer: sub-channel %d (STL = %d) runs past the MST (FL = %d)\n", scid, stl, fl);
+				break;
+			}
 
 			if(!audio_service.IsNone() && scid == audio_service.subchid) {
 				subch_offset = cur_offset;

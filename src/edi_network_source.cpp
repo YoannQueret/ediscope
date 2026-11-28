@@ -294,20 +294,25 @@ void EDIUDPSource::ProcessDatagram(const uint8_t *buf, size_t bytes) {
 
 		std::vector<uint8_t> af_packet;
 		if(pft.PushFragment(frag, af_packet)) {
+			// checked as a directly received AF packet would be: a forged or broken PFT packet could
+			// rebuild anything, down to nothing at all
+			if(!IsCompleteAFPacket(af_packet.data(), af_packet.size())) {
+				fprintf(stderr, "EDIUDPSource: ignored PFT packet that doesn't rebuild a complete AF packet (%zu bytes)\n", af_packet.size());
+				return;
+			}
 			ensemble_frames_count++;
 			observer->EnsembleProcessFrame(&af_packet[0]);
 		}
 		return;
 	}
 
-	if(bytes < 10 || !(buf[0] == 'A' && buf[1] == 'F')) {
+	if(bytes < 12 || !(buf[0] == 'A' && buf[1] == 'F')) {
 		fprintf(stderr, "EDIUDPSource: ignored %zu byte datagram without AF/PF sync\n", bytes);
 		return;
 	}
 
-	size_t len = buf[2] << 24 | buf[3] << 16 | buf[4] << 8 | buf[5];
-	if(10 + len + 2 != bytes) {
-		fprintf(stderr, "EDIUDPSource: ignored AF packet with unexpected size (expected %zu, got %zu bytes)\n", 10 + len + 2, bytes);
+	if(!IsCompleteAFPacket(buf, bytes)) {
+		fprintf(stderr, "EDIUDPSource: ignored AF packet with unexpected size (LEN %u, %zu bytes)\n", AFPacketLen(buf), bytes);
 		return;
 	}
 

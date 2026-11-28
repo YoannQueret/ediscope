@@ -33,6 +33,8 @@
 #ifndef _WIN32
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <errno.h>
 #endif
 #include <algorithm>
 #include <vector>
@@ -119,6 +121,9 @@ protected:
 	int ReadLoop();
 
 	virtual bool CheckFrameCompleted(const SYNC_MAGIC& matched_sync_magic) = 0;
+	// set by CheckFrameCompleted when the header just read can't be right (e.g. an absurd length
+	// after a false sync): ReadLoop then looks for the next sync instead
+	bool frame_invalid = false;
 	virtual void ProcessCompletedFrame(const SYNC_MAGIC& /*matched_sync_magic*/) {observer->EnsembleProcessFrame(&ensemble_frame[0]);}
 public:
 	EnsembleSource(std::string filename, EnsembleSourceObserver *observer, std::string format_name, size_t initial_frame_size);

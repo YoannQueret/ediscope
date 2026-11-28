@@ -95,6 +95,15 @@ struct EDI_TIMING {
 };
 
 
+// --- ENSEMBLE_FRAME_INFO -----------------------------------------------------------------
+// the counters a frame carries with its FIC, for the FIG analysis's time base (-1: not available)
+struct ENSEMBLE_FRAME_INFO {
+	int dlfc = -1;	// EDI: 250 * FCTH + FCT, 0..4999 (the CIF count modulo 5000)
+	int fct = -1;	// EDI/ETI: frame count, 0..249
+	int fp = -1;	// EDI/ETI: frame phase, 0..7 (the CIF count modulo 8)
+};
+
+
 // --- EnsemblePlayerObserver -----------------------------------------------------------------
 class EnsemblePlayerObserver {
 public:
@@ -102,6 +111,9 @@ public:
 
 	virtual void EnsembleChangeFormat(const AUDIO_SERVICE_FORMAT& /*format*/) {}
 	virtual void EnsembleProcessFIC(const uint8_t* /*data*/, size_t /*len*/) {}
+	// every frame's FIC on reception, before (and whether or not) the frame is played - e.g. an EDI
+	// frame received too late to be played is still reported; for the FIG analysis
+	virtual void EnsembleAnalyzeFIC(const uint8_t* /*data*/, size_t /*len*/, const ENSEMBLE_FRAME_INFO& /*info*/) {}
 	// the MNSC byte pair of a frame (ETS 300 799 clause 5.5.1), with its Frame Phase (0..7)
 	virtual void EnsembleProcessMNSC(int /*fp*/, const uint8_t* /*mnsc*/) {}
 	virtual void EnsembleProcessPAD(const uint8_t* /*xpad_data*/, size_t /*xpad_len*/, bool /*exact_xpad_len*/, const uint8_t* /*fpad_data*/) {}
@@ -171,6 +183,7 @@ protected:
 	void PutAudio(const uint8_t *data, size_t len);
 
 	void ProcessFIC(const uint8_t *data, size_t len);
+	void AnalyzeFIC(const uint8_t *data, size_t len, const ENSEMBLE_FRAME_INFO& info);
 	void ProcessMNSC(int fp, const uint8_t *mnsc);
 	void ProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t *fpad_data);
 	void ProcessUntouchedStream(const uint8_t* data, size_t len, size_t duration_ms);

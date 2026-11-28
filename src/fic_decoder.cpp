@@ -865,10 +865,15 @@ void FICDecoder::ProcessFIG0_18(const uint8_t *data, size_t len) {
 
 	// iterate through all services
 	for(size_t offset = 0; offset < len;) {
+		// a truncated entry (header or cluster Ids past the FIG): ignored
+		if(offset + 5 > len)
+			break;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		uint16_t asu_flags = data[offset + 2] << 8 | data[offset + 3];
 		size_t number_of_clusters = data[offset + 4] & 0x1F;
 		offset += 5;
+		if(offset + number_of_clusters > len)
+			break;
 
 		cids_t cids;
 		for(size_t i = 0; i < number_of_clusters; i++)
