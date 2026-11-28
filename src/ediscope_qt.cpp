@@ -748,13 +748,14 @@ void EDIScopeQt::InitWidgets() {
 
 	statusBar()->setSizeGripEnabled(false);
 	statusBar()->addWidget(status_connection);
-	// the ensemble and its date/time aren't in the status bar: the ensemble is in the services
-	// title, every detail of it (date/time included) in the dialog its click opens - their labels
-	// are still kept up to date, hidden, for that dialog
+	// the ensemble isn't in the status bar: it is in the services title, every detail of it in the
+	// dialog its click opens - its label is still kept up to date, hidden, for that dialog
 	status_ensemble->hide();
-	status_datetime->hide();
 	statusBar()->addWidget(margin_block);
 	statusBar()->addPermanentWidget(progress_position);
+	// the ensemble's date/time, always in view (left of the FIB CRC errors) - once it is known
+	statusBar()->addPermanentWidget(status_datetime);
+	status_datetime->hide();
 	statusBar()->addPermanentWidget(status_fib);
 
 	status_datetime->setToolTip("Local date/time (from the ensemble)");
@@ -1323,6 +1324,7 @@ void EDIScopeQt::StopEnsembleSource() {
 	progress_position->hide();
 
 	status_datetime->clear();
+	status_datetime->hide();
 	status_datetime->setToolTip("Local date/time (from the ensemble)");
 	status_edi_delay->clear();
 	margin_block->hide();
@@ -1952,7 +1954,7 @@ QString EDIScopeQt::EnsembleInfoText(QString *ensemble_label) {
 	if(ensemble.inter_table_id != FIC_ENSEMBLE::inter_table_id_none)
 		row("International table", QString::fromStdString(StringTools::IntToHex(ensemble.inter_table_id, 2) + " (" + FICDecoder::ConvertInterTableIDToString(ensemble.inter_table_id) + ")"));
 	if(!status_datetime->text().isEmpty())
-		row("Date/time (local)", QString(status_datetime->text()).remove(QRegularExpression("^Local: ")));
+		row("Date/time (local)", QString(status_datetime->text()).remove(QRegularExpression("^Date/time: ")));
 
 	// --- source ---
 	section("Source");
@@ -2897,7 +2899,8 @@ void EDIScopeQt::ShowDateTime(bool scheduled) {
 		if(dt_str_prev != dt_str) {
 			dt_str_prev = dt_str;
 			PostFromEngine([this, dt_str]() {
-				status_datetime->setText("Local: " + QString::fromStdString(dt_str));
+				status_datetime->setText("Date/time: " + QString::fromStdString(dt_str));
+				status_datetime->show();
 			});
 		}
 	}
