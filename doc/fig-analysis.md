@@ -397,8 +397,12 @@ An entity's interval is the number of transmission frames between two occurrence
 
 *Status: implemented.*
 
-An entity not seen for **10 times its nominal interval** is marked **no longer signalled** (e.g.
-about 1 s for MCI, 10 s for SI, 20 min for databases):
+An entity not seen for **10 times its nominal interval, and at least 10 seconds**, is marked **no
+longer signalled**: 10 s for MCI and SI (10.08 s, in whole transmission frames), 100 s for the
+activation state of FIG 0/6, 20 min for the databases. The 10 s minimum is for MCI: with 10 times
+96 ms (960 ms) alone, a FIG sent about once per second instead of every 96 ms - far too slow, not
+gone - would turn "no longer signalled" between its occurrences, and could even escape the verdict
+altogether (seen on a real multiplex, FIG 0/14 at about 1 s).
 
 - it is shown as such, with the time it was last seen, and its statistics are kept;
 - it no longer counts in its check's verdicts (nor in its worst interval; for FIG 0/2, nor in the
@@ -407,8 +411,9 @@ about 1 s for MCI, 10 s for SI, 20 min for databases):
 - if it comes back, it is judged again from its next interval (the absence isn't an interval), and
   an event "Signalled again after X" is listed in the Events tab.
 
-Between 3 and 10 nominal intervals it is overdue, hence Not compliant, like any entity - as long as
-it is: once no longer signalled, the verdicts no longer take it into account. The time since the
+Between 3 nominal intervals and that limit it is overdue, hence Not compliant, like any entity - as
+long as it is: once no longer signalled, the verdicts no longer take it into account (for an MCI
+entity removed by a reconfiguration: Not compliant for 10 s, then left out). The time since the
 last occurrence is measured as in 3.3: an absence that might be due to missing data doesn't make an
 entity no longer signalled.
 

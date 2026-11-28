@@ -38,6 +38,8 @@ static const double TF_MS = FRAMES_PER_TF * FRAME_MS;
 static const size_t MAX_EVENTS_PER_CHECK = 100;
 // the window of the "last 60 s" verdicts
 static const double LAST_MS = 60000;
+// the shortest absence that makes an entity "no longer signalled" (see NoLongerSignalledLimit)
+static const double NO_LONGER_SIGNALLED_MIN_MS = 10000;
 // that many frames dropped in a row (duplicates, out of order): the frame index itself has jumped
 // (e.g. a file made of several recordings) - the analysis resyncs on it
 static const int RESYNC_AFTER_REJECTED = 8;
@@ -1226,9 +1228,11 @@ double FIGAnalyzer::DegradedLimit(double nominal_ms) {
 	return RoundUpToTF(3 * nominal_ms);
 }
 
-// not seen for that long: no longer signalled (e.g. removed by a reconfiguration)
+// not seen for that long: no longer signalled (e.g. removed by a reconfiguration) - 10 nominal
+// intervals, but at least 10 s: an MCI FIG sent every second instead of every 96 ms is far too
+// slow, not gone, and has to be judged as such
 double FIGAnalyzer::NoLongerSignalledLimit(double nominal_ms) {
-	return RoundUpToTF(10 * nominal_ms);
+	return RoundUpToTF(std::max(10 * nominal_ms, NO_LONGER_SIGNALLED_MIN_MS));
 }
 
 // An interval as it counts for the verdict: while a reconfiguration is being prepared, EN 300 401
@@ -1377,7 +1381,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					e.verdict = PeriodicVerdict(e.max_gap_ms, false, check.nominal_ms);
 					e.verdict_60s = e.verdict;
 				} else {
-					// the current interval: beyond 10 nominal intervals the entity is no longer signalled -
+					// the current interval: beyond NoLongerSignalledLimit() the entity is no longer signalled -
 					// out of the verdicts, its pending interval discarded
 					double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
 					bool current_counts = measurable && !temporary;

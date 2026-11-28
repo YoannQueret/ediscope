@@ -102,7 +102,7 @@ struct FIG_ANALYSIS_ENTITY {
 	uint64_t unmeasurable;	// intervals not measurable (spanning missing data), including the current one
 	FIGVerdict verdict;		// since the start of the analysis
 	FIGVerdict verdict_60s;	// over the last 60 s
-	bool no_longer_signalled;	// not seen for 10 nominal intervals: out of its check's verdict
+	bool no_longer_signalled;	// not seen for 10 nominal intervals (at least 10 s): out of its check's verdict
 	time_t last_seen;		// wall clock, when last seen
 	std::string state;		// e.g. "no start of database", "no longer signalled"
 	FIGHistogram histogram;	// of the completed intervals (not the current one)

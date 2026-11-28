@@ -249,7 +249,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Since start", "Last 60 s", "State"}, detail_stack);
 	SetVerdictHeaderTips(entities_view, 7);
 	entities_view->horizontalHeaderItem(9)->setToolTip("No start of database: a database key only seen in continuations (C/N = 1)\n"
-			"No longer signalled: not seen for 10 nominal intervals - left out of the verdicts of the requirement, judged again if it comes back");
+			"No longer signalled: not seen for 10 nominal intervals (at least 10 s) - left out of the verdicts of the requirement, judged again if it comes back");
 	entities_view->horizontalHeaderItem(6)->setToolTip("Intervals not judged: they span missing data (lost frames, FIBs with a CRC error) "
 			"and none of their parts certainly free of it exceeds the limit");
 	entities_view->setSelectionMode(QAbstractItemView::SingleSelection);
