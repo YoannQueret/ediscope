@@ -132,9 +132,9 @@ void EDIScopeQtFIGHistogram::paintEvent(QPaintEvent* /*event*/) {
 
 		QString limit;
 		if(c < FIGHistogram::classes - 1)
-			limit = QString("≤ %1× %2").arg(FIGHistogram::limits[c]).arg(QString::fromStdString(FIGAnalyzer::FormatInterval(FIGHistogram::limits[c] * nominal_ms)));
+			limit = QString("≤ %1× %2").arg(FIGHistogram::limits[c]).arg(QString::fromStdString(FIGAnalyzer::FormatInterval(FIGHistogram::Limit(c, nominal_ms))));
 		else
-			limit = QString("> %1× %2").arg(FIGHistogram::limits[c - 1]).arg(QString::fromStdString(FIGAnalyzer::FormatInterval(FIGHistogram::limits[c - 1] * nominal_ms)));
+			limit = QString("> %1× %2").arg(FIGHistogram::limits[c - 1]).arg(QString::fromStdString(FIGAnalyzer::FormatInterval(FIGHistogram::Limit(c - 1, nominal_ms))));
 
 		QRectF row(0, y, width(), HISTOGRAM_ROW_HEIGHT);
 		painter.setPen(color);
@@ -407,8 +407,8 @@ void EDIScopeQtFIGWindow::Refresh() {
 		capacity = "the repetition rates can be expected to be about half of the nominal rates, declining towards one third (around 60 components)";
 	else
 		capacity = "the repetition rates can be expected to be about one third of the nominal rates - the minimum allowed";
-	capacity_label->setText("ETSI TS 103 176 V2.6.1 clause 4 and table 1. Verdicts: ✓ at the nominal rate, ~ slower but not below one third of it "
-			"(the minimum allowed), ✗ below. With " + QString::number(snapshot.components) + " service components, " + capacity + ".");
+	capacity_label->setText("ETSI TS 103 176 V2.6.1 clause 4 and table 1. Intervals in whole 96 ms transmission frames. Verdicts: ✓ at the nominal rate, "
+			"~ slower but not below one third of it (the minimum allowed), ✗ below. With " + QString::number(snapshot.components) + " service components, " + capacity + ".");
 
 	// --- checks ---
 	checks_view->setRowCount((int) snapshot.checks.size());

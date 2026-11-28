@@ -28,9 +28,10 @@
 
 
 static const double FRAME_MS = 24.0;
-// the FIB time quantum (3 FIBs per 24 ms frame in transmission mode I): a FIG's position within
-// the 96 ms cycle may move by up to this much without its repetition really being any slower
-static const double TOLERANCE_MS = 8.0;
+// transmission mode I (the only one in EN 300 401 V2.1.1): a transmission frame of 96 ms carries 4
+// CIFs and their 12 FIBs, all sent in the FIC symbols at its start - what a receiver gets on air
+static const int FRAMES_PER_TF = 4;
+static const double TF_MS = FRAMES_PER_TF * FRAME_MS;
 static const size_t MAX_EVENTS = 500;
 // that many frames dropped in a row (duplicates, out of order): the frame index itself has jumped
 // (e.g. a file made of several recordings) - the analysis resyncs on it
@@ -68,13 +69,24 @@ void FIGGapStats::AddGap(double gap_ms) {
 }
 
 
+// a limit in whole transmission frames: rounded up (e.g. 1 s: 11 transmission frames, 1056 ms - a
+// FIG sent exactly every second is 10 or 11 transmission frames apart)
+static double RoundUpToTF(double ms) {
+	return std::ceil(ms / TF_MS - 1e-9) * TF_MS;
+}
+
+
 // --- FIGHistogram -----------------------------------------------------------------
 const double FIGHistogram::limits[FIGHistogram::classes - 1] = {1, 1.5, 2, 3, 5, 10};
 
+double FIGHistogram::Limit(int c, double nominal_ms) {
+	return RoundUpToTF(limits[c] * nominal_ms);
+}
+
 void FIGHistogram::Add(double gap_ms, double nominal_ms) {
-	// the same FIB time quantum tolerance as the verdicts, so "<= 1x" and "<= 3x" match them
+	// rounded up as the verdicts, so "<= 1x" and "<= 3x" match them
 	int c = 0;
-	while(c < classes - 1 && gap_ms > limits[c] * nominal_ms + TOLERANCE_MS)
+	while(c < classes - 1 && gap_ms > Limit(c, nominal_ms))
 		c++;
 	counts[c]++;
 }
@@ -152,10 +164,13 @@ void FIGAnalyzer::InitChecks() {
 void FIGAnalyzer::Reset() {
 	std::lock_guard<std::mutex> lock(mutex);
 	now_ms = 0;
-	fib_ms = FRAME_MS / 3;
+	observed_ms = 0;
 	frame_pos = 0;
 	frame_index = -1;
 	frame_modulus = 0;
+	tf_offset = 0;
+	tf = 0;
+	next_config_tf = -1;
 	prev_fct = -1;
 	prev_fp = -1;
 	fp_valid = true;
@@ -281,8 +296,11 @@ int FIGAnalyzer::FrameIndex(int dlfc, int fct, int fp, int& modulus) {
 	return fct;
 }
 
-void FIGAnalyzer::AddMissing(double start_ms, double end_ms) {
-	if(!missing.empty() && start_ms <= missing.back().end_ms)
+void FIGAnalyzer::AddMissing(int64_t first_tf, int64_t last_tf) {
+	double start_ms = first_tf * TF_MS;
+	double end_ms = last_tf * TF_MS;
+	// merged with the previous range if it is the same or the next transmission frame
+	if(!missing.empty() && start_ms <= missing.back().end_ms + TF_MS)
 		missing.back().end_ms = std::max(missing.back().end_ms, end_ms);
 	else
 		missing.push_back({start_ms, end_ms});
@@ -298,6 +316,8 @@ void FIGAnalyzer::AddMissing(double start_ms, double end_ms) {
 			event.note = "not judged (data missing)";
 }
 
+// whether missing data may hide an occurrence between transmission frames a and b (excluded: an
+// entity seen in a transmission frame is seen there, whatever else is missing in it)
 bool FIGAnalyzer::MissingBetween(double a_ms, double b_ms) const {
 	if(a_ms < missing_pruned_until_ms)
 		return true;
@@ -307,28 +327,30 @@ bool FIGAnalyzer::MissingBetween(double a_ms, double b_ms) const {
 	return it != missing.end() && it->start_ms < b_ms;
 }
 
-// The interval from a to b, as far as it can be measured. Missing data in between can only hide
-// occurrences, i.e. make the interval look longer than it is: an interval within the limit is taken
-// as is; a longer one spanning missing data is taken from its parts certainly free of missing data
-// (before the first, after the last) when one of them exceeds the limit too - a guaranteed lower
-// bound; otherwise it isn't measurable.
+// The interval from transmission frame a to b, as far as it can be measured. Missing data in between
+// can only hide occurrences, i.e. make the interval look longer than it is: an interval within the
+// limit is taken as is; a longer one spanning missing data is taken from its parts certainly free of
+// missing data (up to the first transmission frame with missing data, from the last one) when one of
+// them exceeds the limit too - a guaranteed lower bound; otherwise it isn't measurable.
 double FIGAnalyzer::MeasureGap(double a_ms, double b_ms, double limit_ms, bool& measurable) const {
 	measurable = true;
 	double gap = b_ms - a_ms;
 	if(gap <= limit_ms || !MissingBetween(a_ms, b_ms))
 		return gap;
 
+	// (a range may start before a or end after b: then the first/last transmission frame with missing
+	// data in between is the one right after a/before b)
 	double leading = 0;
 	if(a_ms >= missing_pruned_until_ms) {
 		std::deque<MissingRange>::const_iterator first = std::upper_bound(missing.begin(), missing.end(), a_ms,
 				[](double t, const MissingRange& r) {return t < r.end_ms;});
-		leading = first->start_ms - a_ms;
+		leading = std::max(first->start_ms - a_ms, TF_MS);
 	}
 	// the last range starting before b
 	std::deque<MissingRange>::const_iterator last = std::lower_bound(missing.begin(), missing.end(), b_ms,
 			[](const MissingRange& r, double t) {return r.start_ms < t;});
 	double last_end_ms = last == missing.begin() ? missing_pruned_until_ms : std::prev(last)->end_ms;
-	double trailing = b_ms - std::min(last_end_ms, b_ms);
+	double trailing = b_ms - std::min(last_end_ms, b_ms - TF_MS);
 
 	double part = std::max(leading, trailing);
 	if(part > limit_ms)
@@ -387,12 +409,25 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	int64_t prev_pos = frame_pos;
 	if(frames > 0)
 		frame_pos += advance;
+
+	// the transmission frame: aligned on the CIF count (from the frame index if its modulus is a
+	// multiple of 4, else from FIG 0/0 - see ProcessFIG0), never going back
+	if(index >= 0 && modulus % FRAMES_PER_TF == 0)
+		tf_offset = (int) (((index - frame_pos) % FRAMES_PER_TF + FRAMES_PER_TF) % FRAMES_PER_TF);
+	int64_t prev_tf = tf;
+	int64_t frame_tf = (frame_pos + tf_offset) / FRAMES_PER_TF;
+	tf = frames > 0 ? std::max(frame_tf, prev_tf) : frame_tf;
+	now_ms = tf * TF_MS;
+	observed_ms = (frame_pos + 1) * FRAME_MS;
+
 	if(frames > 0 && discontinuity) {
 		discontinuities++;
-		// the frames lost - or, if none (e.g. a reconnection without any), a mark just before this
-		// frame, so that intervals across the discontinuity are known to span it
-		double end_ms = frame_pos * FRAME_MS;
-		AddMissing(std::min((prev_pos + 1) * FRAME_MS, end_ms - 0.5), end_ms);
+		// the transmission frames of the frames lost - or, if none (e.g. a reconnection without
+		// any), this one, so that intervals across the discontinuity are known to span it
+		if(advance > 1)
+			AddMissing(std::max(prev_tf, (prev_pos + 1 + tf_offset) / FRAMES_PER_TF), std::max(prev_tf, (frame_pos - 1 + tf_offset) / FRAMES_PER_TF));
+		else
+			AddMissing(tf, tf);
 	}
 	frame_index = index;
 	frame_modulus = modulus;
@@ -402,13 +437,8 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	frames++;
 
 	size_t fib_count = len / 32;
-	if(fib_count)
-		fib_ms = FRAME_MS / fib_count;
-	for(size_t i = 0; i < fib_count; i++) {
-		now_ms = frame_pos * FRAME_MS + i * fib_ms;
+	for(size_t i = 0; i < fib_count; i++)
 		ProcessFIB(data + i * 32);
-	}
-	now_ms = (frame_pos + 1) * FRAME_MS;
 
 	CloseExpiredEvents();
 }
@@ -420,7 +450,7 @@ void FIGAnalyzer::ProcessFIB(const uint8_t *fib) {
 	uint16_t crc_calced = CalcCRC::CalcCRC_CRC16_CCITT.Calc(fib, 30);
 	if(crc_stored != crc_calced) {
 		fib_crc_errors++;
-		AddMissing(now_ms, now_ms + fib_ms);
+		AddMissing(tf, tf);
 		return;
 	}
 
@@ -451,7 +481,7 @@ void FIGAnalyzer::ProcessFIG(int type, const uint8_t *data, size_t len) {
 	Fig& fig = figs[name];
 	if(fig.gaps.count == 0) {
 		fig.description = FIGDescription(type, ext);
-	} else {
+	} else if(now_ms != fig.gaps.last_ms) {
 		// no requirement at this level: any interval spanning missing data from its certain parts
 		bool measurable;
 		double gap = MeasureGap(fig.gaps.last_ms, now_ms, 0, measurable);
@@ -490,6 +520,10 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				(uint32_t) (data[offset] << 8 | data[offset + 1]);
 	};
 	auto sid_name = [&](uint32_t sid) {return "SId " + Hex(sid, pd ? 8 : 4);};
+
+	// MCI of the next configuration: a reconfiguration is being prepared (see VerdictGap)
+	if(cn && !oe && (ext == 1 || ext == 2 || ext == 3 || ext == 4 || ext == 7 || ext == 8 || ext == 13 || ext == 14))
+		next_config_tf = tf;
 
 	// FIG 0/6, 0/21, 0/24 use C/N and OE for their own purposes (database start/continuation,
 	// other ensemble); 0/19 and 0/26 are temporary signalling - handled first
@@ -593,7 +627,10 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	switch(ext) {
 	case 0:
 		Occurrence("0/0", 0, "Ensemble");
-		// cross-check: the CIF count (EN 300 401 clause 6.4.1) is the one of the frame carrying it
+		// cross-check: the CIF count (EN 300 401 clause 6.4.1) is the one of the frame carrying it; with
+		// FCT alone (modulus 250), it gives the alignment of the transmission frames
+		if(len >= 4 && (data[2] & 0x1F) < 20 && data[3] < 250 && frame_index >= 0 && frame_modulus % FRAMES_PER_TF)
+			tf_offset = (int) ((((data[2] & 0x1F) * 250 + data[3] - frame_pos) % FRAMES_PER_TF + FRAMES_PER_TF) % FRAMES_PER_TF);
 		if(len >= 4 && frame_index >= 0) {
 			int cif_high = data[2] & 0x1F;
 			int cif_low = data[3];
@@ -803,10 +840,14 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 	if(entity.gaps.count == 0) {
 		entity.name = name;
 	} else {
+		// one occurrence per transmission frame
+		if(now_ms == entity.gaps.last_ms)
+			return;
 		bool measurable;
-		double gap = MeasureGap(entity.gaps.last_ms, now_ms, it->second.nominal_ms + TOLERANCE_MS, measurable);
+		double gap = MeasureGap(entity.gaps.last_ms, now_ms, OKLimit(it->second.nominal_ms), measurable);
 		if(measurable) {
 			entity.gaps.AddGap(gap);
+			entity.verdict_gap_ms = std::max(entity.verdict_gap_ms, VerdictGap(gap, entity.gaps.last_ms, it->second.nominal_ms));
 			entity.histogram.Add(gap, it->second.nominal_ms);
 		} else {
 			entity.gaps.unmeasurable++;
@@ -888,6 +929,9 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 }
 
 void FIGAnalyzer::AddToEvent(Event& event) {
+	// one repetition per transmission frame
+	if(event.gaps.count && now_ms == event.gaps.last_ms)
+		return;
 	// a burst with missing data in its window isn't judged at all (see AddMissing)
 	if(event.gaps.count) {
 		double gap = now_ms - event.gaps.last_ms;
@@ -920,14 +964,31 @@ void FIGAnalyzer::CloseExpiredEvents() {
 
 
 // --- verdicts and snapshot -----------------------------------------------------------------
+double FIGAnalyzer::OKLimit(double nominal_ms) {
+	return RoundUpToTF(nominal_ms);
+}
+
+// "shall not fall below one third of the nominal rates"
+double FIGAnalyzer::DegradedLimit(double nominal_ms) {
+	return RoundUpToTF(3 * nominal_ms);
+}
+
+// An interval as it counts for the verdict: while a reconfiguration is being prepared, EN 300 401
+// clause 6.1 lets the current configuration be signalled only once over two 96 ms periods (the
+// other one carrying the next configuration) - an MCI interval of 2 transmission frames is then OK.
+double FIGAnalyzer::VerdictGap(double gap_ms, double from_ms, double nominal_ms) const {
+	if(nominal_ms == TF_MS && gap_ms <= 2 * TF_MS && next_config_tf >= 0 && next_config_tf * TF_MS >= from_ms)
+		return std::min(gap_ms, TF_MS);
+	return gap_ms;
+}
+
 FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, double nominal_ms) {
 	// nothing to judge yet: only one occurrence so far, and not overdue
-	if(!has_closed_gap && max_gap_ms <= nominal_ms + TOLERANCE_MS)
+	if(!has_closed_gap && max_gap_ms <= OKLimit(nominal_ms))
 		return FIGVerdict::OBSERVING;
-	if(max_gap_ms <= nominal_ms + TOLERANCE_MS)
+	if(max_gap_ms <= OKLimit(nominal_ms))
 		return FIGVerdict::OK;
-	// "shall not fall below one third of the nominal rates"
-	if(max_gap_ms <= 3 * nominal_ms + TOLERANCE_MS)
+	if(max_gap_ms <= DegradedLimit(nominal_ms))
 		return FIGVerdict::DEGRADED;
 	return FIGVerdict::FAIL;
 }
@@ -944,9 +1005,9 @@ FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) {
 	FIGVerdict gap_verdict;
 	if(repetitions < 2)
 		gap_verdict = event.complete ? FIGVerdict::FAIL : FIGVerdict::OBSERVING;
-	else if(max_gap <= event.nominal_ms + TOLERANCE_MS)
+	else if(max_gap <= OKLimit(event.nominal_ms))
 		gap_verdict = FIGVerdict::OK;
-	else if(max_gap <= 3 * event.nominal_ms + TOLERANCE_MS)
+	else if(max_gap <= DegradedLimit(event.nominal_ms))
 		gap_verdict = FIGVerdict::DEGRADED;
 	else
 		gap_verdict = FIGVerdict::FAIL;
@@ -969,7 +1030,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 	std::lock_guard<std::mutex> lock(mutex);
 
 	FIG_ANALYSIS_SNAPSHOT snapshot;
-	snapshot.observed_ms = frames ? now_ms : 0;
+	snapshot.observed_ms = frames ? observed_ms : 0;
 	snapshot.frames = frames;
 	snapshot.frames_lost = frames_lost;
 	snapshot.duplicates = duplicates;
@@ -1023,21 +1084,26 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 
 				// the current interval, and for the slowly repeated databases (10 s, 2 min) the wait
 				// from the start of the observation until the first occurrence - it is at least that long
-				double limit_ms = check.nominal_ms + TOLERANCE_MS;
+				double limit_ms = OKLimit(check.nominal_ms);
+				double verdict_gap_ms = entity.verdict_gap_ms;
 				bool measurable;
 				double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
-				if(measurable)
+				if(measurable) {
 					e.max_gap_ms = std::max(e.max_gap_ms, current_ms);
-				else
+					verdict_gap_ms = std::max(verdict_gap_ms, VerdictGap(current_ms, entity.gaps.last_ms, check.nominal_ms));
+				} else {
 					e.unmeasurable++;
+				}
 				if(check.nominal_ms >= 10000) {
 					double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
-					if(measurable)
+					if(measurable) {
 						e.max_gap_ms = std::max(e.max_gap_ms, first_ms);
-					else
+						verdict_gap_ms = std::max(verdict_gap_ms, first_ms);
+					} else {
 						e.unmeasurable++;
+					}
 				}
-				e.verdict = PeriodicVerdict(e.max_gap_ms, entity.gaps.count > 1, check.nominal_ms);
+				e.verdict = PeriodicVerdict(verdict_gap_ms, entity.gaps.count > 1, check.nominal_ms);
 				e.histogram = entity.histogram;
 				c.histogram.Merge(entity.histogram);
 				c.worst_gap_ms = std::max(c.worst_gap_ms, e.max_gap_ms);
@@ -1072,7 +1138,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		f.description = kv.second.description;
 		f.count = kv.second.gaps.count;
 		f.bytes = kv.second.bytes;
-		f.rate_per_s = now_ms > 0 ? f.count * 1000.0 / now_ms : 0;
+		f.rate_per_s = observed_ms > 0 ? f.count * 1000.0 / observed_ms : 0;
 		// including the current interval and the wait for its very first occurrence
 		bool measurable;
 		double current_ms = MeasureGap(kv.second.gaps.last_ms, now_ms, 0, measurable);

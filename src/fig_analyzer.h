@@ -50,9 +50,11 @@
 // FIG 1/1, each database key for FIG 0/6/0/21/0/24, ... - since that is how the requirements are
 // phrased. Time is counted in frames (24 ms each), from the frame index carried with each FIC
 // (EDI DLFC, ETI FCT and FP): network jitter doesn't affect the figures, and lost, duplicated or
-// reordered frames are told apart. Missing data (lost frames, FIBs with a CRC error) can only hide
-// occurrences, so an interval spanning it is judged on its parts certainly free of it.
-// See doc/fig-analysis.md.
+// reordered frames are told apart. An occurrence is dated by its 96 ms transmission frame (the 12
+// FIBs of transmission mode I are all sent at its start), so intervals are whole transmission
+// frames and the limits are rounded up to whole transmission frames. Missing data (lost frames,
+// FIBs with a CRC error) can only hide occurrences, so an interval spanning it is judged on its
+// parts certainly free of it. See doc/fig-analysis.md.
 // Fed with the raw FIC of every frame, independently of (and next to) FICDecoder.
 
 enum class FIGVerdict {NONE, OBSERVING, OK, DEGRADED, FAIL};
@@ -74,10 +76,12 @@ struct FIGGapStats {
 };
 
 // distribution of the intervals between repetitions, in classes relative to the nominal interval:
-// <= 1x (nominal), <= 1.5x, <= 2x, <= 3x (the minimum rate allowed), <= 5x, <= 10x, > 10x
+// <= 1x (nominal), <= 1.5x, <= 2x, <= 3x (the minimum rate allowed), <= 5x, <= 10x, > 10x - each
+// limit rounded up to whole transmission frames, as for the verdicts
 struct FIGHistogram {
 	static const int classes = 7;
 	static const double limits[classes - 1];	// upper limit of each class, in multiples of the nominal interval
+	static double Limit(int c, double nominal_ms);	// upper limit of class c (< classes - 1), in ms
 	uint64_t counts[classes] = {};
 
 	void Add(double gap_ms, double nominal_ms);
@@ -166,6 +170,7 @@ private:
 	struct Entity {
 		std::string name;
 		FIGGapStats gaps;
+		double verdict_gap_ms = 0;	// largest interval for the verdict (reconfiguration allowance applied)
 		FIGHistogram histogram;
 	};
 
@@ -215,19 +220,23 @@ private:
 
 	std::mutex mutex;
 
-	// missing data (lost frames, FIBs with a CRC error), in observation time, oldest first, merged
+	// missing data (lost frames, FIBs with a CRC error): the transmission frames concerned, from the
+	// first to the last (as times, multiples of 96 ms), oldest first, merged
 	struct MissingRange {
 		double start_ms;
 		double end_ms;
 	};
 
-	double now_ms;			// observation time of the FIB being processed
-	double fib_ms;			// time quantum of a FIB in the current frame
+	double now_ms;			// time of the current transmission frame (when its FIBs were sent)
+	double observed_ms;		// observation time, up to the end of the current frame
 
 	// time base: the frame index carried with each FIC (doc/fig-analysis.md section 3.1)
 	int64_t frame_pos;		// position of the current frame, in frames since the first one
 	int frame_index;		// frame index of the current frame (-1: none), modulo frame_modulus
 	int frame_modulus;
+	int tf_offset;			// (CIF count - frame_pos) mod 4: CIF count mod 4 = 0 starts a transmission frame
+	int64_t tf;				// transmission frame of the current frame, since the first one
+	int64_t next_config_tf;	// last transmission frame with MCI of the next configuration (C/N = 1)
 	std::chrono::steady_clock::time_point frame_clock;	// when the current frame was received
 	int prev_fct;			// FCT and FP of the current frame (-1: none)
 	int prev_fp;
@@ -263,7 +272,8 @@ private:
 	void CloseExpiredEvents();
 
 	int FrameIndex(int dlfc, int fct, int fp, int& modulus);
-	void AddMissing(double start_ms, double end_ms);
+	void AddMissing(int64_t first_tf, int64_t last_tf);
+	double VerdictGap(double gap_ms, double from_ms, double nominal_ms) const;
 	bool MissingBetween(double a_ms, double b_ms) const;
 	double MeasureGap(double a_ms, double b_ms, double limit_ms, bool& measurable) const;
 
@@ -273,6 +283,8 @@ private:
 	void ProcessFIG1(const uint8_t *data, size_t len);
 	void ProcessFIG2(const uint8_t *data, size_t len);
 
+	static double OKLimit(double nominal_ms);
+	static double DegradedLimit(double nominal_ms);
 	static FIGVerdict PeriodicVerdict(double max_gap_ms, bool has_closed_gap, double nominal_ms);
 	static FIGVerdict EventVerdict(const Event& event);
 public:
