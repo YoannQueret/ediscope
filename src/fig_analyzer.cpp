@@ -1129,10 +1129,10 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 			if(cluster.end_event && !cluster.end_event->complete)
 				ShortenWindow(*cluster.end_event, "next announcement after ");
 
-			// already in progress when the analysis started: seen within the first nominal interval of
-			// the start burst, or as an ongoing announcement (New flag clear) within the first interval
-			// of its continuation (once per second, up to 3 s)
-			bool already_running = !cluster.seen && (now_ms <= OKLimit(100) || (!new_flag && now_ms <= DegradedLimit(1000)));
+			// already in progress when the analysis started: first seen within the first interval of its
+			// continuation (once per second, up to 3 s) - an ongoing announcement would be seen by then.
+			// The New flag can't tell: some multiplexers keep it set for the whole announcement
+			bool already_running = !cluster.seen && now_ms <= DegradedLimit(1000);
 
 			cluster.active = true;
 			cluster.asw = asw;
@@ -1187,7 +1187,7 @@ void FIGAnalyzer::AddToEvent(Event& event) {
 void FIGAnalyzer::ShortenWindow(Event& event, const std::string& reason) {
 	event.window_ms = std::max(TF_MS, now_ms - event.t0_ms);
 	event.complete = true;
-	std::string note = reason + FormatInterval(event.window_ms) + ": judged on that window";
+	std::string note = reason + FormatInterval(event.window_ms) + (event.judged ? ": judged on that window" : "");
 	event.note = event.note.empty() ? note : event.note + "; " + note;
 }
 

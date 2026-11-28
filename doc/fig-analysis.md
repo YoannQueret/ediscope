@@ -323,12 +323,14 @@ A burst is an **event**, judged when its window is over:
   are mentioned in the note of the event.
 - **Already running:** signalling already in progress when the analysis starts cannot be judged
   as a burst ("already in progress when the observation started", verdict —):
-  - a burst first seen within its first nominal interval of the analysis (CEI: 1056 ms; start or
-    end of announcement: 192 ms) may have started before;
-  - an announcement first seen with the New flag clear (ongoing announcement) within the first
-    continuation interval (once per second, up to 3072 ms) is one already running. Seen later
-    with the New flag clear, it can only be a new announcement from a multiplexer not setting the
-    New flag (an ongoing one would have been seen in continuation within that time): it is judged.
+  - a CEI first seen within its first nominal interval of the analysis (1056 ms) may have started
+    before;
+  - an announcement first seen within the first interval of its continuation (once per second, up
+    to 3072 ms) may be one already running: an ongoing announcement is seen by then. Seen later,
+    it is a new one, and judged. The New flag can't tell: some multiplexers keep it set for the
+    whole announcement, its end included (seen live), so an
+    announcement already running would look new. The price: a new announcement starting in the
+    first 3 seconds of the analysis isn't judged.
 - **Missing data** inside the window: "not judged (data missing)" (3.3).
 
 The last 100 events of each check are kept, so that a flood on one check doesn't evict the
