@@ -20,9 +20,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <map>
+#include <mutex>
+#include <thread>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -57,6 +63,15 @@ static const int DNS_PACKET_BUF_SIZE = NS_PACKETSZ * 4;
 #endif
 static const int HTTP_TIMEOUT_S = 5;
 static const int HTTP_MAX_REDIRECTS = 5;
+// how long a fetched SI.xml or logo is shared (see SharedFetch)
+static const int HTTP_SHARE_S = 60;
+// a failure that may be passing (no response, an incomplete one, a server error): tried again, up to
+// twice, after that long (then twice as long)
+static const int HTTP_RETRY_DELAY_MS = 1000;
+static const int HTTP_ATTEMPTS = 3;
+// fetches running at the same time towards one server, at most (as web browsers do): a server hit
+// by dozens of TLS handshakes at once may leave some of them unanswered (seen with a logo server)
+static const int HTTP_PER_HOST = 4;
 
 
 std::string RadioDNSResolver::DeriveGCC(int ecc, uint32_t sid, bool sid_32bit) {
@@ -467,14 +482,21 @@ bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& statu
 			p = line_end + 2;
 			if(chunk_size == 0)
 				break;
-			if(p + chunk_size > rest.size())
-				break;	// truncated response
+			if(p + chunk_size > rest.size()) {
+				error = "incomplete response (" + std::to_string(rest.size()) + " bytes received, a chunk goes further)";
+				return false;
+			}
 			decoded.append(rest, p, chunk_size);
 			p += chunk_size + 2;	// skip the chunk's own trailing CRLF
 		}
 		body = decoded;
 	} else if(content_length >= 0) {
-		body = rest.substr(0, std::min((size_t) content_length, rest.size()));
+		// fewer bytes than announced: the connection stopped early (e.g. a timeout) - not a valid body
+		if(rest.size() < (size_t) content_length) {
+			error = "incomplete response (" + std::to_string(rest.size()) + " of " + std::to_string(content_length) + " bytes received)";
+			return false;
+		}
+		body = rest.substr(0, (size_t) content_length);
 	} else {
 		// no Content-Length/chunked - what we already read (until the server closed the
 		// connection, since the request asked for Connection: close) is the whole body
@@ -531,10 +553,28 @@ bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::st
 	bool ok = true;
 	std::string response;
 
-	if(SSL_connect(ssl) != 1) {
-		char err_buf[256];
-		ERR_error_string_n(ERR_get_error(), err_buf, sizeof(err_buf));
-		error = std::string("TLS handshake failed: ") + err_buf;
+	int connect_result = SSL_connect(ssl);
+	if(connect_result != 1) {
+		// OpenSSL's own error if it has one; else the socket's: its receive timeout, most often - which
+		// OpenSSL 3 reports as "want read" (the socket is blocking, so that is all it can mean)
+		unsigned long ssl_error = ERR_get_error();
+		int ssl_reason = SSL_get_error(ssl, connect_result);
+#ifdef _WIN32
+		bool timed_out = WSAGetLastError() == WSAETIMEDOUT;
+#else
+		bool timed_out = errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+		if(ssl_error) {
+			char err_buf[256];
+			ERR_error_string_n(ssl_error, err_buf, sizeof(err_buf));
+			error = std::string("TLS handshake failed: ") + err_buf;
+		} else if(ssl_reason == SSL_ERROR_WANT_READ || ssl_reason == SSL_ERROR_WANT_WRITE || (ssl_reason == SSL_ERROR_SYSCALL && timed_out)) {
+			error = "TLS handshake failed: timeout (no answer within " + std::to_string(HTTP_TIMEOUT_S) + " s)";
+		} else if(ssl_reason == SSL_ERROR_SYSCALL || ssl_reason == SSL_ERROR_ZERO_RETURN) {
+			error = "TLS handshake failed: connection closed by the server";
+		} else {
+			error = "TLS handshake failed (SSL error " + std::to_string(ssl_reason) + ")";
+		}
 		ok = false;
 	}
 
@@ -640,6 +680,104 @@ bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::stri
 
 namespace {
 
+// --- shared fetches -----------------------------------------------------------------
+// The services of an ensemble are resolved at the same time, and those of a provider share its
+// SI.xml and often logos: each URL is fetched once - by whichever resolution asks first, the others
+// waiting for it - and its result shared for HTTP_SHARE_S (failures aren't kept), with at most
+// HTTP_PER_HOST fetches at once towards a server. Fetching the same files over and over, all at
+// once, got TLS handshakes to time out, hence logos missing.
+struct HTTP_FETCH {
+	bool ok = false;
+	int status = 0;
+	std::string content_type;
+	std::string body;
+	std::string error;
+	std::string final_url;
+};
+
+// one of the HTTP_PER_HOST fetch slots of a server, held while in scope
+class HostSlot {
+	static std::mutex mutex;
+	static std::condition_variable freed;
+	static std::map<std::string, int> used;
+	std::string host;
+public:
+	HostSlot(const std::string& url) {
+		// the server: what is between "://" and the next "/"
+		size_t start = url.find("://");
+		start = start == std::string::npos ? 0 : start + 3;
+		host = url.substr(start, url.find('/', start) - start);
+		std::unique_lock<std::mutex> lock(mutex);
+		freed.wait(lock, [this]() {return used[host] < HTTP_PER_HOST;});
+		used[host]++;
+	}
+	~HostSlot() {
+		std::lock_guard<std::mutex> lock(mutex);
+		if(--used[host] == 0)
+			used.erase(host);
+		freed.notify_all();
+	}
+};
+std::mutex HostSlot::mutex;
+std::condition_variable HostSlot::freed;
+std::map<std::string, int> HostSlot::used;
+
+HTTP_FETCH FetchWithRetry(const std::string& url) {
+	HTTP_FETCH result;
+	for(int attempt = 0; attempt < HTTP_ATTEMPTS; attempt++) {
+		if(attempt)
+			std::this_thread::sleep_for(std::chrono::milliseconds(HTTP_RETRY_DELAY_MS << (attempt - 1)));
+		HostSlot slot(url);	// (a redirect is most often to the same server, e.g. http:// to https://)
+		result = HTTP_FETCH();
+		result.ok = RadioDNSResolver::HttpGetUrl(url, result.status, result.content_type, result.body, result.error, &result.final_url);
+		if(result.ok && result.status < 500)
+			break;
+	}
+	return result;
+}
+
+std::mutex shared_fetches_mutex;
+std::map<std::string, std::pair<std::chrono::steady_clock::time_point, std::shared_future<HTTP_FETCH>>> shared_fetches;
+
+HTTP_FETCH SharedFetch(const std::string& url) {
+	std::promise<HTTP_FETCH> promise;
+	std::shared_future<HTTP_FETCH> future;
+	bool fetch_here = false;
+	{
+		std::lock_guard<std::mutex> lock(shared_fetches_mutex);
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		for(auto it = shared_fetches.begin(); it != shared_fetches.end();) {
+			bool done = it->second.second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+			if(done && now - it->second.first > std::chrono::seconds(HTTP_SHARE_S))
+				it = shared_fetches.erase(it);
+			else
+				++it;
+		}
+		auto it = shared_fetches.find(url);
+		if(it != shared_fetches.end()) {
+			future = it->second.second;
+		} else {
+			future = promise.get_future().share();
+			shared_fetches[url] = std::make_pair(now, future);
+			fetch_here = true;
+		}
+	}
+	if(!fetch_here)
+		return future.get();
+
+	HTTP_FETCH result = FetchWithRetry(url);
+	promise.set_value(result);
+	std::lock_guard<std::mutex> lock(shared_fetches_mutex);
+	auto it = shared_fetches.find(url);
+	if(it != shared_fetches.end()) {
+		if(!result.ok || result.status != 200)
+			shared_fetches.erase(it);	// a failure: asked again next time
+		else
+			it->second.first = std::chrono::steady_clock::now();	// shared from now on
+	}
+	return result;
+}
+
 // a <serviceProvider> or <service> element shares the same child structure for the fields we care
 // about (ETSI TS 102 818 clause 5.2.2.1/5.2.2.2) - only <service> additionally carries <bearer>s
 void ExtractSIService(const XMLNode& node, RDNS_XML_SERVICE& out) {
@@ -717,13 +855,12 @@ bool RadioDNSResolver::ParseSIXml(const std::string& xml, const std::string& own
 }
 
 bool RadioDNSResolver::FetchLogo(RDNS_XML_LOGO& logo) {
-	int status = 0;
-	std::string content_type, error, body;
-	if(!HttpGetUrl(logo.url, status, content_type, body, error) || status != 200) {
+	HTTP_FETCH fetch = SharedFetch(logo.url);
+	if(!fetch.ok || fetch.status != 200) {
 		logo.data.clear();
 		return false;
 	}
-	logo.data.assign(body.begin(), body.end());
+	logo.data.assign(fetch.body.begin(), fetch.body.end());
 	return true;
 }
 
@@ -757,8 +894,13 @@ RDNS_RESULT RadioDNSResolver::Resolve(int ecc, int eid, uint32_t sid, bool sid_3
 	// path per RadioDNS's "HOWTO - Make an SI file accessible to RadioDNS Hybrid Radio Devices" -
 	// redirects followed (e.g. to https://, as some providers do)
 	std::string si_url = "http://" + result.srv_target + ":" + std::to_string(result.srv_port) + "/radiodns/spi/3.1/SI.xml";
-	std::string si_final_url;
-	bool http_exchange_ok = HttpGetUrl(si_url, result.http_status, result.http_content_type, result.si_xml, result.http.detail, &si_final_url);
+	HTTP_FETCH si_fetch = SharedFetch(si_url);
+	result.http_status = si_fetch.status;
+	result.http_content_type = si_fetch.content_type;
+	result.si_xml = si_fetch.body;
+	result.http.detail = si_fetch.error;
+	std::string si_final_url = si_fetch.final_url;
+	bool http_exchange_ok = si_fetch.ok;
 	std::string redirected = si_final_url != si_url ? ", redirected to " + si_final_url : "";
 	if(http_exchange_ok && result.http_status == 200) {
 		result.http.success = true;
@@ -769,7 +911,8 @@ RDNS_RESULT RadioDNSResolver::Resolve(int ecc, int eid, uint32_t sid, bool sid_3
 	} else if(!redirected.empty()) {
 		result.http.detail += redirected;
 	}
-	// else: result.http.detail was already set by HttpGetUrl() to the connection/protocol error
+	// else: result.http.detail was already set by HttpGetUrl() to the connection/protocol error (after
+	// the last attempt, see FetchWithRetry)
 
 	if(result.http.success) {
 		std::string own_bearer_uri = BuildDABBearerURI(result.gcc, eid, sid, sid_32bit, scids);

@@ -149,7 +149,9 @@ public:
 
 	// fetches one logo's pixel data over HTTP or HTTPS, whichever its own url uses - many
 	// real-world providers serve logos (often via a CDN) over HTTPS even though an SI.xml is
-	// never required to use it
+	// never required to use it. Like the SI.xml, a logo is fetched once for all the resolutions
+	// asking for it at the same time, and shared for a minute; a passing failure is tried again (twice);
+	// at most 4 fetches at once towards a server
 	static bool FetchLogo(RDNS_XML_LOGO& logo);
 
 	// a plain HTTP(S) GET of a URL (no certificate validation, see HttpsGet) - also used by the
