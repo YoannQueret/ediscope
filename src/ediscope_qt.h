@@ -166,6 +166,7 @@ private:
 	std::string history_pending_uri;
 	std::atomic<bool> first_frame_received;
 	QString source_uri;
+	std::string source_label;	// ensemble label of the current network source (see UpdateNetworkLabel)
 
 	// recording
 	std::mutex rec_mutex;
@@ -395,6 +396,9 @@ private:
 	void OnUriActivated(int index);
 	void OpenFile();
 	void AddToNetworkHistory(const std::string& uri);
+	void FillNetworkHistory(const std::vector<std::string>& history, int current);
+	void FitNetworkHistoryList();
+	void UpdateNetworkLabel(const std::string& uri, const std::string& label);
 
 	void OnMuteToggled(bool checked);
 	void OnVolumeChanged(int value);

@@ -92,6 +92,12 @@ static std::string GetNetworkHistoryPath() {
 	return GetConfigDir() + "/network_history";
 }
 
+// the ensemble label last seen on each saved source - a file of its own, "<URI>\t<label>" lines, so
+// that network_history stays a plain list of URIs
+static std::string GetNetworkLabelsPath() {
+	return GetConfigDir() + "/network_labels";
+}
+
 static std::vector<std::string> LoadNetworkHistory() {
 	static const std::string PREFIX_FILE = "file://";
 
@@ -126,6 +132,39 @@ static void SaveNetworkHistory(const std::vector<std::string>& history) {
 #endif
 	for(const std::string& uri : history)
 		file << uri << "\n";
+}
+
+static std::map<std::string, std::string> LoadNetworkLabels() {
+	std::map<std::string, std::string> labels;
+#ifdef _WIN32
+	std::ifstream file(std::filesystem::path(QString::fromStdString(GetNetworkLabelsPath()).toStdWString()));
+#else
+	std::ifstream file(GetNetworkLabelsPath());
+#endif
+	std::string line;
+	while(std::getline(file, line)) {
+		size_t tab = line.find('\t');
+		if(tab != std::string::npos && tab > 0)
+			labels[line.substr(0, tab)] = line.substr(tab + 1);
+	}
+	return labels;
+}
+
+// (the config dir exists: a label is only saved for a source already in the history)
+static void SaveNetworkLabels(const std::map<std::string, std::string>& labels) {
+#ifdef _WIN32
+	std::ofstream file(std::filesystem::path(QString::fromStdString(GetNetworkLabelsPath()).toStdWString()));
+#else
+	std::ofstream file(GetNetworkLabelsPath());
+#endif
+	for(const std::pair<const std::string, std::string>& kv : labels)
+		file << kv.first << "\t" << kv.second << "\n";
+}
+
+// a saved source as listed: "<URI> - <ensemble label>", or just the URI while no label is known
+static QString NetworkHistoryItemText(const std::string& uri, const std::map<std::string, std::string>& labels) {
+	std::map<std::string, std::string>::const_iterator it = labels.find(uri);
+	return QString::fromStdString(uri) + (it != labels.end() && !it->second.empty() ? " - " + QString::fromStdString(it->second) : QString());
 }
 
 static int64_t SteadyNowMs() {
@@ -365,12 +404,15 @@ QWidget* EDIScopeQt::InitToolBar() {
 			"Local file source\n"
 			"file:///path/to/file.eti (or .edi)\n"
 			"...or pick \"" + NETWORK_URI_BROWSE_ITEM + "\" from the dropdown");
-	combo_uri->addItem(NETWORK_URI_BROWSE_ITEM);
-	for(const std::string& uri : LoadNetworkHistory())
-		combo_uri->addItem(QString::fromStdString(uri));
-	combo_uri->setCurrentIndex(-1);
+	FillNetworkHistory(LoadNetworkHistory(), -1);
 	combo_uri->lineEdit()->clear();
 	connect(combo_uri, QOverload<int>::of(&QComboBox::activated), this, &EDIScopeQt::OnUriActivated);
+	// a saved source picked from the list: the box gets its URI alone - the ensemble label is only
+	// there to recognise it in the list, it isn't part of the source
+	connect(combo_uri, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int index) {
+		if(index > 0 && combo_uri->itemData(index).isValid())
+			combo_uri->lineEdit()->setText(combo_uri->itemData(index).toString());
+	});
 	connect(combo_uri->lineEdit(), &QLineEdit::returnPressed, this, [this]() {
 		if(!btn_connect->isChecked())
 			btn_connect->setChecked(true);
@@ -1280,6 +1322,7 @@ void EDIScopeQt::StopEnsembleSource() {
 		ensemble_source = nullptr;
 	}
 	source_uri.clear();
+	source_label.clear();
 	history_pending_uri.clear();
 
 	// frames of the previous connection still waiting for their due time must not refill the FIC
@@ -1348,13 +1391,65 @@ void EDIScopeQt::AddToNetworkHistory(const std::string& uri) {
 		history.resize(NETWORK_HISTORY_MAX_ENTRIES);
 	SaveNetworkHistory(history);
 
+	// the label may have come before the source joined the history (see OnChangeEnsemble)
+	if(!source_label.empty() && QString::fromStdString(uri) == source_uri)
+		UpdateNetworkLabel(uri, source_label);
+	FillNetworkHistory(history, 1);
+}
+
+// the saved sources in the URI box: the file picker entry, then each source ("<URI> - <ensemble
+// label>"), its URI as the item's data; current: the index to select (-1: none)
+void EDIScopeQt::FillNetworkHistory(const std::vector<std::string>& history, int current) {
+	std::map<std::string, std::string> labels = LoadNetworkLabels();
 	combo_uri->blockSignals(true);
 	combo_uri->clear();
 	combo_uri->addItem(NETWORK_URI_BROWSE_ITEM);
-	for(const std::string& h : history)
-		combo_uri->addItem(QString::fromStdString(h));
-	combo_uri->setCurrentIndex(1);
+	for(const std::string& uri : history)
+		combo_uri->addItem(NetworkHistoryItemText(uri, labels), QString::fromStdString(uri));
+	combo_uri->setCurrentIndex(current);
+	if(current > 0)
+		combo_uri->lineEdit()->setText(combo_uri->itemData(current).toString());	// the URI alone (see above)
 	combo_uri->blockSignals(false);
+	FitNetworkHistoryList();
+}
+
+// the dropdown list as wide as its longest entry (the labels make them longer than the box)
+void EDIScopeQt::FitNetworkHistoryList() {
+	QFontMetrics metrics(combo_uri->view()->font());
+	int width = 0;
+	for(int i = 0; i < combo_uri->count(); i++)
+		width = std::max(width, metrics.horizontalAdvance(combo_uri->itemText(i)));
+	combo_uri->view()->setMinimumWidth(width + 40);
+}
+
+// the ensemble label of a saved source, as last seen - updated if it changed
+void EDIScopeQt::UpdateNetworkLabel(const std::string& uri, const std::string& label) {
+	std::vector<std::string> history = LoadNetworkHistory();
+	if(std::find(history.begin(), history.end(), uri) == history.end())
+		return;	// not (yet) a saved source
+
+	std::map<std::string, std::string> labels = LoadNetworkLabels();
+	if(labels[uri] == label)
+		return;
+	labels[uri] = label;
+	// only the saved sources' labels are kept
+	for(std::map<std::string, std::string>::iterator it = labels.begin(); it != labels.end();) {
+		if(std::find(history.begin(), history.end(), it->first) == history.end())
+			it = labels.erase(it);
+		else
+			++it;
+	}
+	SaveNetworkLabels(labels);
+
+	// the list shows it right away - the box keeps the URI alone (setItemText() would put the new
+	// text in it, if that source is the current one)
+	int index = combo_uri->findData(QString::fromStdString(uri));
+	if(index > 0) {
+		QString box_text = combo_uri->lineEdit()->text();
+		combo_uri->setItemText(index, NetworkHistoryItemText(uri, labels));
+		combo_uri->lineEdit()->setText(box_text);
+		FitNetworkHistoryList();
+	}
 }
 
 void EDIScopeQt::OnUriActivated(int index) {
@@ -1387,7 +1482,12 @@ void EDIScopeQt::OnConnectToggled(bool checked) {
 		return;
 	}
 
-	std::string uri = combo_uri->currentText().trimmed().toStdString();
+	// (should the box ever hold a listed entry's text, with its ensemble label: its URI is the item's data)
+	QString text = combo_uri->currentText().trimmed();
+	int history_index = combo_uri->findText(text);
+	if(history_index > 0 && combo_uri->itemData(history_index).isValid())
+		text = combo_uri->itemData(history_index).toString();
+	std::string uri = text.toStdString();
 
 	auto fail = [this](const QString& message) {
 		QMessageBox::critical(this, "Connection error", message);
@@ -2564,6 +2664,12 @@ void EDIScopeQt::OnEDITiming(const EDI_TIMING& timing) {
 
 void EDIScopeQt::OnChangeEnsemble(const FIC_ENSEMBLE& new_ensemble) {
 	ensemble = new_ensemble;
+	// the saved source's ensemble label (its full label), kept up to date
+	if(!ensemble.label.IsNone() && (source_uri.startsWith("tcp://") || source_uri.startsWith("udp://"))) {
+		source_label = QString::fromStdString(FICDecoder::ConvertLabelToUTF8(ensemble.label, nullptr)).simplified().toStdString();
+		if(!source_label.empty())
+			UpdateNetworkLabel(source_uri.toStdString(), source_label);
+	}
 	RescanRDNSServices();	// the ensemble's ECC (hence every service's GCC) may have just changed
 	if(links_window->isVisible())
 		links_window->SetEnsembleEid(ensemble.eid);
