@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <set>
 
 #include "fic_decoder.h"
 #include "tools.h"
@@ -33,7 +34,10 @@ static const double FRAME_MS = 24.0;
 // CIFs and their 12 FIBs, all sent in the FIC symbols at its start - what a receiver gets on air
 static const int FRAMES_PER_TF = 4;
 static const double TF_MS = FRAMES_PER_TF * FRAME_MS;
-static const size_t MAX_EVENTS = 500;
+// the events kept per check
+static const size_t MAX_EVENTS_PER_CHECK = 100;
+// the window of the "last 60 s" verdicts
+static const double LAST_MS = 60000;
 // that many frames dropped in a row (duplicates, out of order): the frame index itself has jumped
 // (e.g. a file made of several recordings) - the analysis resyncs on it
 static const int RESYNC_AFTER_REJECTED = 8;
@@ -973,6 +977,7 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 	std::map<std::string, Check>::iterator it = checks.find(check_id);
 	if(it == checks.end())
 		return;
+	const Check& check = it->second;
 	Entity& entity = it->second.entities[key];
 	if(entity.gaps.count == 0) {
 		entity.name = name;
@@ -981,16 +986,28 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 		if(now_ms == entity.gaps.last_ms)
 			return;
 		bool measurable;
-		double gap = MeasureGap(entity.gaps.last_ms, now_ms, OKLimit(it->second.nominal_ms), measurable);
-		if(measurable) {
+		double gap = MeasureGap(entity.gaps.last_ms, now_ms, OKLimit(check.nominal_ms), measurable);
+		if(measurable && gap > NoLongerSignalledLimit(check.nominal_ms)) {
+			// back after being no longer signalled: judged again from its next interval on
+			Event& event = OpenEvent(check_id, entity.name, "Signalled again after " + FormatInterval(gap), 0, check.nominal_ms, false);
+			event.judged = false;
+			AddToEvent(event);
+			event.complete = true;
+		} else if(measurable) {
+			double verdict_gap = VerdictGap(gap, entity.gaps.last_ms, check.nominal_ms);
 			entity.gaps.AddGap(gap);
-			entity.verdict_gap_ms = std::max(entity.verdict_gap_ms, VerdictGap(gap, entity.gaps.last_ms, it->second.nominal_ms));
-			entity.histogram.Add(gap, it->second.nominal_ms);
+			entity.verdict_gap_ms = std::max(entity.verdict_gap_ms, verdict_gap);
+			entity.histogram.Add(gap, check.nominal_ms);
+			entity.last_closed_ms = verdict_gap;
+			entity.recent.emplace_back(now_ms, verdict_gap);
+			while(!entity.recent.empty() && entity.recent.front().first < now_ms - LAST_MS)
+				entity.recent.pop_front();
 		} else {
 			entity.gaps.unmeasurable++;
 		}
 	}
 	entity.gaps.Occurred(now_ms);
+	entity.last_seen = time(nullptr);
 }
 
 // a database key in a continuation (C/N = 1): not a cycle occurrence, but a key never seen with a
@@ -1006,7 +1023,7 @@ void FIGAnalyzer::Continuation(const std::string& check_id, uint64_t key, const 
 	}
 }
 
-FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms) {
+FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms, bool already_running) {
 	Check& check = checks[check_id];
 	check.events++;
 
@@ -1021,17 +1038,48 @@ FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const st
 	e.nominal_ms = nominal_ms;
 	e.window_ms = window_ms;
 	e.complete = false;
-	e.judged = true;
 	// signalling already in progress when the observation started can't be judged as a burst
-	if(now_ms < 1500) {
+	e.judged = !already_running;
+	if(already_running)
 		e.note = "already in progress when the observation started";
-		e.judged = false;
-	}
 	events.push_back(e);
+	Event& added = events.back();
+	TrimEvents(check_id);
+	return added;
+}
 
-	while(events.size() > MAX_EVENTS && events.front().complete)
-		events.pop_front();
-	return events.back();
+// the last MAX_EVENTS_PER_CHECK events of each check are kept, so that a flood on one check
+// doesn't evict the others'
+void FIGAnalyzer::TrimEvents(const std::string& check_id) {
+	size_t count = 0;
+	for(const Event& event : events)
+		if(event.check_id == check_id)
+			count++;
+	for(std::list<Event>::iterator it = events.begin(); count > MAX_EVENTS_PER_CHECK && it != events.end();) {
+		if(it->check_id == check_id && it->complete) {
+			ForgetEvent(&*it);
+			it = events.erase(it);
+			count--;
+		} else {
+			++it;
+		}
+	}
+}
+
+// no longer points to an event about to be removed
+void FIGAnalyzer::ForgetEvent(const Event *event) {
+	for(std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
+		if(it->second == event)
+			it = open_cei.erase(it);
+		else
+			++it;
+	}
+	for(std::pair<const std::pair<std::string, uint64_t>, Cluster>& kv : clusters) {
+		if(kv.second.start_event == event)
+			kv.second.start_event = nullptr;
+		if(kv.second.end_event == event)
+			kv.second.end_event = nullptr;
+	}
 }
 
 void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::string& name) {
@@ -1040,8 +1088,26 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 
 	std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.find(event_key);
 	Event *event = it != open_cei.end() ? it->second : nullptr;
+
+	// a CEI lasting longer than required: repetitions after the window belong to the same event as
+	// long as they follow each other within 3 nominal intervals - not judged, sending more than
+	// required isn't penalised
+	if(event && event->complete) {
+		double last_ms = event->after_window ? event->after_window_last_ms : event->gaps.last_ms;
+		if(now_ms - last_ms <= DegradedLimit(check.nominal_ms)) {
+			if(now_ms != last_ms) {
+				event->after_window++;
+				event->after_window_last_ms = now_ms;
+			}
+			return;
+		}
+		open_cei.erase(it);
+		event = nullptr;
+	}
+
 	if(!event) {
-		event = &OpenEvent(check_id, name, "CEI (change event indication)", check.burst_window_ms, check.nominal_ms);
+		// already in progress: its first repetition within the first nominal interval of the analysis
+		event = &OpenEvent(check_id, name, "CEI (change event indication)", check.burst_window_ms, check.nominal_ms, now_ms <= OKLimit(check.nominal_ms));
 		open_cei[event_key] = event;
 	}
 	AddToEvent(*event);
@@ -1057,10 +1123,21 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 		bool changed = cluster.active && cluster.asw != asw;
 		bool renewed = cluster.active && !changed && new_flag && !cluster.new_flag;
 		if(!cluster.active || changed || renewed) {
+			// the bursts of the previous announcement end here: judged on what they lasted
+			if(cluster.start_event && !cluster.start_event->complete)
+				ShortenWindow(*cluster.start_event, "next announcement after ");
+			if(cluster.end_event && !cluster.end_event->complete)
+				ShortenWindow(*cluster.end_event, "next announcement after ");
+
+			// already in progress when the analysis started: seen within the first nominal interval of
+			// the start burst, or as an ongoing announcement (New flag clear) within the first interval
+			// of its continuation (once per second, up to 3 s)
+			bool already_running = !cluster.seen && (now_ms <= OKLimit(100) || (!new_flag && now_ms <= DegradedLimit(1000)));
+
 			cluster.active = true;
 			cluster.asw = asw;
 			cluster.start_ms = now_ms;
-			cluster.start_event = &OpenEvent(fig + "s", name, "Announcement start (" + AnnouncementTypeName(asw) + ")", 5000, 100);
+			cluster.start_event = &OpenEvent(fig + "s", name, "Announcement start (" + AnnouncementTypeName(asw) + ")", 5000, 100, already_running);
 			if(changed)
 				cluster.start_event->note = "ASw flags changed during the announcement (not allowed, TS 103 176 clause 7.2.5)";
 			cluster.end_event = nullptr;
@@ -1077,16 +1154,19 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 		}
 	} else {
 		if(cluster.active) {
-			// end of the announcement
+			// end of the announcement - a start burst still open ends here (e.g. a 1 s announcement)
 			cluster.active = false;
+			if(cluster.start_event && !cluster.start_event->complete)
+				ShortenWindow(*cluster.start_event, "announcement ended after ");
 			cluster.start_event = nullptr;
-			cluster.end_event = &OpenEvent(fig + "e", name, "Announcement end (" + AnnouncementTypeName(cluster.asw) + ")", 2000, 100);
+			cluster.end_event = &OpenEvent(fig + "e", name, "Announcement end (" + AnnouncementTypeName(cluster.asw) + ")", 2000, 100, false);
 			checks[fig + "c"].entities.erase(key);
 		}
 		if(cluster.end_event && !cluster.end_event->complete)
 			AddToEvent(*cluster.end_event);
 		cluster.new_flag = false;
 	}
+	cluster.seen = true;
 }
 
 void FIGAnalyzer::AddToEvent(Event& event) {
@@ -1102,6 +1182,15 @@ void FIGAnalyzer::AddToEvent(Event& event) {
 	event.gaps.Occurred(now_ms);
 }
 
+// the burst legitimately ends now (e.g. the announcement ended): judged on the window it had, the
+// expected repetitions scaled accordingly
+void FIGAnalyzer::ShortenWindow(Event& event, const std::string& reason) {
+	event.window_ms = std::max(TF_MS, now_ms - event.t0_ms);
+	event.complete = true;
+	std::string note = reason + FormatInterval(event.window_ms) + ": judged on that window";
+	event.note = event.note.empty() ? note : event.note + "; " + note;
+}
+
 void FIGAnalyzer::CloseExpiredEvents() {
 	// a burst is judged once its window (plus one nominal interval of grace) is over
 	for(Event& event : events) {
@@ -1109,8 +1198,11 @@ void FIGAnalyzer::CloseExpiredEvents() {
 			continue;
 		event.complete = true;
 	}
+	// a CEI stays open to repetitions after its window while they follow each other (see CEI)
 	for(std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
-		if(it->second->complete)
+		const Event *event = it->second;
+		double last_ms = event->after_window ? event->after_window_last_ms : event->gaps.last_ms;
+		if(event->complete && now_ms - last_ms > DegradedLimit(event->nominal_ms))
 			it = open_cei.erase(it);
 		else
 			++it;
@@ -1134,6 +1226,11 @@ double FIGAnalyzer::DegradedLimit(double nominal_ms) {
 	return RoundUpToTF(3 * nominal_ms);
 }
 
+// not seen for that long: no longer signalled (e.g. removed by a reconfiguration)
+double FIGAnalyzer::NoLongerSignalledLimit(double nominal_ms) {
+	return RoundUpToTF(10 * nominal_ms);
+}
+
 // An interval as it counts for the verdict: while a reconfiguration is being prepared, EN 300 401
 // clause 6.1 lets the current configuration be signalled only once over two 96 ms periods (the
 // other one carrying the next configuration) - an MCI interval of 2 transmission frames is then OK.
@@ -1154,19 +1251,22 @@ FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, 
 	return FIGVerdict::FAIL;
 }
 
-FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) {
+// the longest interval of a burst, including the silence from the last repetition to the end of the
+// window (or to now, while it is open) - a burst that stops early doesn't score better than one
+// that slows down
+double FIGAnalyzer::EventMaxGap(const Event& event) const {
+	double window_end_ms = event.t0_ms + event.window_ms;
+	double silence_ms = std::max(0.0, (event.complete ? window_end_ms : std::min(now_ms, window_end_ms)) - event.gaps.last_ms);
+	return std::max(event.gaps.max_gap_ms, silence_ms);
+}
+
+FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) const {
 	if(!event.judged)
 		return FIGVerdict::NONE;
 
-	// the nominal number of repetitions over the window, e.g. 5 for "once per second for 5 seconds"
-	double expected = event.window_ms / event.nominal_ms;
-	int repetitions = (int) event.gaps.count;
-	double max_gap = event.gaps.max_gap_ms;
-
+	double max_gap = EventMaxGap(event);
 	FIGVerdict gap_verdict;
-	if(repetitions < 2)
-		gap_verdict = event.complete ? FIGVerdict::FAIL : FIGVerdict::OBSERVING;
-	else if(max_gap <= OKLimit(event.nominal_ms))
+	if(max_gap <= OKLimit(event.nominal_ms))
 		gap_verdict = FIGVerdict::OK;
 	else if(max_gap <= DegradedLimit(event.nominal_ms))
 		gap_verdict = FIGVerdict::DEGRADED;
@@ -1176,6 +1276,9 @@ FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) {
 	if(!event.complete)
 		return gap_verdict == FIGVerdict::FAIL ? FIGVerdict::FAIL : FIGVerdict::OBSERVING;
 
+	// the nominal number of repetitions over the window, e.g. 5 for "once per second for 5 seconds"
+	double expected = event.window_ms / event.nominal_ms;
+	int repetitions = (int) event.gaps.count;
 	FIGVerdict count_verdict;
 	if(repetitions + 0.5 >= expected)
 		count_verdict = FIGVerdict::OK;
@@ -1185,6 +1288,12 @@ FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) {
 		count_verdict = FIGVerdict::FAIL;
 
 	return std::max(gap_verdict, count_verdict);
+}
+
+// the worse of two verdicts, NONE (nothing to judge) not counting
+static void Worst(FIGVerdict& verdict, FIGVerdict other) {
+	if(other != FIGVerdict::NONE)
+		verdict = verdict == FIGVerdict::NONE ? other : std::max(verdict, other);
 }
 
 FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
@@ -1203,11 +1312,10 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 	snapshot.fib_crc_errors = fib_crc_errors;
 	uint64_t good_fibs = fibs - fib_crc_errors;
 	snapshot.fic_load = good_fibs ? (double) fig_bytes / (good_fibs * 30) : 0;
-	snapshot.services = (int) service_components.size();
-	for(const std::pair<const uint64_t, int>& kv : service_components)
-		snapshot.components += kv.second;
 
-	std::map<std::string, FIGVerdict> fig_verdicts;
+	// verdicts of each FIG (since start, last 60 s) - FIG 1/n and 2/n from their own entities
+	std::map<std::string, std::pair<FIGVerdict, FIGVerdict>> fig_verdicts;
+	std::set<uint64_t> services_gone;	// FIG 0/2 entities no longer signalled
 
 	// in definition order (FIG 0/0, 0/1, ... - not alphabetical)
 	std::vector<const std::pair<const std::string, Check>*> ordered;
@@ -1230,8 +1338,15 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		c.burst = check.kind == CheckKind::BURST;
 		c.events = check.events;
 		c.verdict = FIGVerdict::NONE;
+		c.verdict_60s = FIGVerdict::NONE;
+		c.no_longer_signalled = 0;
 
 		if(check.kind == CheckKind::PERIODIC) {
+			double limit_ms = OKLimit(check.nominal_ms);
+			bool slow = check.nominal_ms >= 10000;
+			// FIG 0/20 is temporary signalling (TS 103 176 annex C): judged while signalled, its stop isn't a fault
+			bool temporary = kv.first == "0/20";
+
 			for(const std::pair<const uint64_t, Entity>& ekv : check.entities) {
 				const Entity& entity = ekv.second;
 				FIG_ANALYSIS_ENTITY e;
@@ -1243,12 +1358,11 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 				e.avg_gap_ms = entity.gaps.AvgGap();
 				e.max_gap_ms = entity.gaps.max_gap_ms;
 				e.unmeasurable = entity.gaps.unmeasurable;
-
-				// the current interval, and for the slowly repeated databases (10 s, 2 min) the wait
-				// from the start of the observation until the first occurrence - it is at least that long
-				double limit_ms = OKLimit(check.nominal_ms);
-				double verdict_gap_ms = entity.verdict_gap_ms;
+				e.no_longer_signalled = false;
+				e.last_seen = entity.last_seen;
+				e.histogram = entity.histogram;
 				bool measurable;
+
 				if(entity.gaps.count == 0) {
 					// a database key seen only in continuations: no start of database since the start of
 					// the observation - judged as the wait for a first occurrence
@@ -1259,32 +1373,72 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					if(!measurable)
 						e.unmeasurable++;
 					e.verdict = PeriodicVerdict(e.max_gap_ms, false, check.nominal_ms);
-					c.worst_gap_ms = std::max(c.worst_gap_ms, e.max_gap_ms);
-					c.verdict = c.verdict == FIGVerdict::NONE ? e.verdict : std::max(c.verdict, e.verdict);
-					c.entities.push_back(e);
-					continue;
-				}
-				double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
-				if(measurable) {
-					e.max_gap_ms = std::max(e.max_gap_ms, current_ms);
-					verdict_gap_ms = std::max(verdict_gap_ms, VerdictGap(current_ms, entity.gaps.last_ms, check.nominal_ms));
+					e.verdict_60s = e.verdict;
 				} else {
-					e.unmeasurable++;
-				}
-				if(check.nominal_ms >= 10000) {
-					double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
-					if(measurable) {
-						e.max_gap_ms = std::max(e.max_gap_ms, first_ms);
-						verdict_gap_ms = std::max(verdict_gap_ms, first_ms);
-					} else {
+					// the current interval: beyond 10 nominal intervals the entity is no longer signalled -
+					// out of the verdicts, its pending interval discarded
+					double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
+					bool current_counts = measurable && !temporary;
+					if(!measurable) {
 						e.unmeasurable++;
+					} else if(current_ms > NoLongerSignalledLimit(check.nominal_ms)) {
+						e.no_longer_signalled = true;
+						e.state = "no longer signalled";
+						current_counts = false;
+					}
+					double current_verdict_ms = current_counts ? VerdictGap(current_ms, entity.gaps.last_ms, check.nominal_ms) : 0;
+					if(current_counts)
+						e.max_gap_ms = std::max(e.max_gap_ms, current_ms);
+
+					// since start: every interval ended, the current one, and for the slowly repeated
+					// databases (10 s, 2 min) the wait from the start of the observation until the first
+					// occurrence - at least that long - if within the degraded limit (an entity first seen
+					// later is taken as new, e.g. added by a reconfiguration)
+					double verdict_gap_ms = std::max(entity.verdict_gap_ms, current_verdict_ms);
+					if(slow) {
+						double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
+						if(!measurable) {
+							e.unmeasurable++;
+						} else if(first_ms <= DegradedLimit(check.nominal_ms)) {
+							e.max_gap_ms = std::max(e.max_gap_ms, first_ms);
+							verdict_gap_ms = std::max(verdict_gap_ms, first_ms);
+						}
+					}
+					e.verdict = PeriodicVerdict(verdict_gap_ms, entity.gaps.count > 1, check.nominal_ms);
+
+					// last 60 s: the intervals ended in the last 60 s (for the databases: the last one
+					// ended) and the current one
+					if(e.no_longer_signalled) {
+						e.verdict_60s = FIGVerdict::NONE;
+					} else {
+						double recent_ms = -1;
+						if(slow) {
+							recent_ms = entity.last_closed_ms;
+						} else {
+							for(const std::pair<double, double>& interval : entity.recent)
+								if(interval.first >= now_ms - LAST_MS)
+									recent_ms = std::max(recent_ms, interval.second);
+						}
+						e.verdict_60s = PeriodicVerdict(std::max({recent_ms, current_verdict_ms, 0.0}), recent_ms >= 0, check.nominal_ms);
 					}
 				}
-				e.verdict = PeriodicVerdict(verdict_gap_ms, entity.gaps.count > 1, check.nominal_ms);
-				e.histogram = entity.histogram;
-				c.histogram.Merge(entity.histogram);
-				c.worst_gap_ms = std::max(c.worst_gap_ms, e.max_gap_ms);
-				c.verdict = c.verdict == FIGVerdict::NONE ? e.verdict : std::max(c.verdict, e.verdict);
+
+				if(e.no_longer_signalled) {
+					c.no_longer_signalled++;
+					if(kv.first == "0/2")
+						services_gone.insert(ekv.first);
+				} else {
+					c.histogram.Merge(entity.histogram);
+					c.worst_gap_ms = std::max(c.worst_gap_ms, e.max_gap_ms);
+					Worst(c.verdict, e.verdict);
+					Worst(c.verdict_60s, e.verdict_60s);
+					// FIG 1/n, 2/n: the extension is the first field of the key
+					if(kv.first == "1" || kv.first == "2") {
+						std::pair<FIGVerdict, FIGVerdict>& fv = fig_verdicts["FIG " + kv.first + "/" + std::to_string(ekv.first >> 48)];
+						Worst(fv.first, e.verdict);
+						Worst(fv.second, e.verdict_60s);
+					}
+				}
 				c.entities.push_back(e);
 			}
 		} else {
@@ -1293,9 +1447,11 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					continue;
 				FIGVerdict v = EventVerdict(event);
 				c.histogram.Merge(event.histogram);
-				if(v != FIGVerdict::NONE)
-					c.verdict = c.verdict == FIGVerdict::NONE ? v : std::max(c.verdict, v);
-				c.worst_gap_ms = std::max(c.worst_gap_ms, event.gaps.max_gap_ms);
+				Worst(c.verdict, v);
+				// last 60 s: the events open or whose window ended in the last 60 s
+				if(!event.complete || event.t0_ms + event.window_ms >= now_ms - LAST_MS)
+					Worst(c.verdict_60s, v);
+				c.worst_gap_ms = std::max(c.worst_gap_ms, EventMaxGap(event));
 			}
 		}
 
@@ -1303,10 +1459,20 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		if(c.entities.empty() && c.events == 0)
 			continue;
 
-		FIGVerdict& fv = fig_verdicts[c.fig];
-		if(c.verdict != FIGVerdict::NONE)
-			fv = fv == FIGVerdict::NONE ? c.verdict : std::max(fv, c.verdict);
+		if(kv.first != "1" && kv.first != "2") {
+			std::pair<FIGVerdict, FIGVerdict>& fv = fig_verdicts[c.fig];
+			Worst(fv.first, c.verdict);
+			Worst(fv.second, c.verdict_60s);
+		}
 		snapshot.checks.push_back(c);
+	}
+
+	// services (and their components) still signalled
+	for(const std::pair<const uint64_t, int>& kv : service_components) {
+		if(services_gone.count(kv.first))
+			continue;
+		snapshot.services++;
+		snapshot.components += kv.second;
 	}
 
 	for(const std::pair<const std::string, Fig>& kv : figs) {
@@ -1322,14 +1488,9 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		double first_ms = MeasureGap(0, kv.second.gaps.first_ms, 0, measurable);
 		f.max_gap_ms = std::max({kv.second.gaps.max_gap_ms, current_ms, first_ms});
 
-		// FIG 1/x and 2/x share one check each
-		std::string check_fig = f.fig;
-		if(check_fig.compare(0, 6, "FIG 1/") == 0)
-			check_fig = "FIG 1/x";
-		else if(check_fig.compare(0, 6, "FIG 2/") == 0)
-			check_fig = "FIG 2/x";
-		std::map<std::string, FIGVerdict>::const_iterator vit = fig_verdicts.find(check_fig);
-		f.verdict = vit != fig_verdicts.end() ? vit->second : FIGVerdict::NONE;
+		std::map<std::string, std::pair<FIGVerdict, FIGVerdict>>::const_iterator vit = fig_verdicts.find(f.fig);
+		f.verdict = vit != fig_verdicts.end() ? vit->second.first : FIGVerdict::NONE;
+		f.verdict_60s = vit != fig_verdicts.end() ? vit->second.second : FIGVerdict::NONE;
 		snapshot.figs.push_back(f);
 	}
 	// FIG 0/x in numerical order, then FIG 1/x, ...
@@ -1340,7 +1501,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		return ta != tb ? ta < tb : ea < eb;
 	});
 
-	for(std::deque<Event>::const_reverse_iterator it = events.rbegin(); it != events.rend(); ++it) {
+	for(std::list<Event>::const_reverse_iterator it = events.rbegin(); it != events.rend(); ++it) {
 		FIG_ANALYSIS_EVENT e;
 		e.time = it->time;
 		e.t_ms = it->t0_ms;
@@ -1350,10 +1511,12 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		e.requirement = it->requirement;
 		e.repetitions = (int) it->gaps.count;
 		e.span_ms = it->gaps.count ? it->gaps.last_ms - it->gaps.first_ms : 0;
-		e.max_gap_ms = it->gaps.max_gap_ms;
+		e.max_gap_ms = it->judged ? EventMaxGap(*it) : it->gaps.max_gap_ms;
 		e.complete = it->complete;
 		e.verdict = EventVerdict(*it);
 		e.note = it->note;
+		if(it->after_window)
+			e.note += std::string(e.note.empty() ? "" : "; ") + "+" + std::to_string(it->after_window) + " repetition(s) after the window, not judged";
 		e.nominal_ms = it->nominal_ms;
 		e.histogram = it->histogram;
 		snapshot.events.push_back(e);

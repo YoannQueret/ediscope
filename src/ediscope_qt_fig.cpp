@@ -32,6 +32,15 @@
 #include "tools.h"
 
 
+static const char *SINCE_START_TIP = "Verdict since the start of the analysis (the audit view: a single long interval keeps it until Reset)";
+static const char *LAST_60S_TIP = "Verdict over the last 60 seconds: the intervals ended in that time and the current one "
+		"(for the databases: the last ended interval and the current one) - the present state";
+
+static void SetVerdictHeaderTips(QTableWidget *table, int since_start_column) {
+	table->horizontalHeaderItem(since_start_column)->setToolTip(SINCE_START_TIP);
+	table->horizontalHeaderItem(since_start_column + 1)->setToolTip(LAST_60S_TIP);
+}
+
 static QTableWidget* CreateTable(const QStringList& headers, QWidget *parent) {
 	QTableWidget *table = new QTableWidget(0, headers.size(), parent);
 	table->setHorizontalHeaderLabels(headers);
@@ -210,7 +219,8 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	QSplitter *splitter = new QSplitter(Qt::Vertical, tabs);
 	splitter->setChildrenCollapsible(false);
 
-	checks_view = CreateTable({"FIG", "Usage", "ETSI TS 103 176 requirement", "Measured", "Worst interval", "Verdict"}, splitter);
+	checks_view = CreateTable({"FIG", "Usage", "ETSI TS 103 176 requirement", "Measured", "Worst interval", "Since start", "Last 60 s"}, splitter);
+	SetVerdictHeaderTips(checks_view, 5);
 	checks_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	checks_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	connect(checks_view, &QTableWidget::itemSelectionChanged, this, [this]() {
@@ -236,7 +246,10 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	QHBoxLayout *detail_row = new QHBoxLayout();
 	detail_row->setSpacing(14);
 	detail_stack = new QStackedWidget(detail);
-	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Verdict", "State"}, detail_stack);
+	entities_view = CreateTable({"Entity", "Repetitions", "Min interval", "Avg interval", "Max interval", "Since last", "Not measurable", "Since start", "Last 60 s", "State"}, detail_stack);
+	SetVerdictHeaderTips(entities_view, 7);
+	entities_view->horizontalHeaderItem(9)->setToolTip("No start of database: a database key only seen in continuations (C/N = 1)\n"
+			"No longer signalled: not seen for 10 nominal intervals - left out of the verdicts of the requirement, judged again if it comes back");
 	entities_view->horizontalHeaderItem(6)->setToolTip("Intervals not judged: they span missing data (lost frames, FIBs with a CRC error) "
 			"and none of their parts certainly free of it exceeds the limit");
 	entities_view->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -269,7 +282,8 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	tabs->addTab(splitter, "Repetition (ETSI)");
 
 	// --- "FIGs" tab ---
-	figs_view = CreateTable({"FIG", "Description", "Count", "Rate", "Bytes", "Max interval", "Verdict"}, tabs);
+	figs_view = CreateTable({"FIG", "Description", "Count", "Rate", "Bytes", "Max interval", "Since start", "Last 60 s"}, tabs);
+	SetVerdictHeaderTips(figs_view, 6);
 	figs_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	figs_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	tabs->addTab(figs_view, "FIGs");
@@ -368,7 +382,7 @@ void EDIScopeQtFIGWindow::FillEvents(QTableWidget *table, const std::vector<FIG_
 			SetCell(table, row, column++, QString::fromStdString(e.requirement));
 		SetCell(table, row, column++, QString::number(e.repetitions), true);
 		SetCell(table, row, column++, Interval(e.span_ms), true);
-		SetCell(table, row, column++, e.repetitions > 1 ? Interval(e.max_gap_ms) : QString(), true);
+		SetCell(table, row, column++, e.max_gap_ms > 0 ? Interval(e.max_gap_ms) : QString(), true);
 		SetVerdictCell(table, row, column++, e.complete || e.verdict == FIGVerdict::FAIL ? e.verdict : FIGVerdict::OBSERVING);
 		SetCell(table, row, column++, QString::fromStdString(e.note.empty() ? (e.complete ? "" : "burst in progress") : e.note));
 	}
@@ -422,9 +436,13 @@ void EDIScopeQtFIGWindow::Refresh() {
 		SetCell(checks_view, row, 0, QString::fromStdString(c.fig), true);
 		SetCell(checks_view, row, 1, QString::fromStdString(c.usage));
 		SetCell(checks_view, row, 2, QString::fromStdString(c.requirement));
-		SetCell(checks_view, row, 3, c.burst ? QString("%1 event(s)").arg(c.events) : QString("%1 entit%2").arg(c.entities.size()).arg(c.entities.size() == 1 ? "y" : "ies"));
+		QString measured = c.burst ? QString("%1 event(s)").arg(c.events) : QString("%1 entit%2").arg(c.entities.size()).arg(c.entities.size() == 1 ? "y" : "ies");
+		if(c.no_longer_signalled)
+			measured += QString(" (%1 no longer signalled)").arg(c.no_longer_signalled);
+		SetCell(checks_view, row, 3, measured);
 		SetCell(checks_view, row, 4, c.worst_gap_ms > 0 ? Interval(c.worst_gap_ms) : QString(), true);
 		SetVerdictCell(checks_view, row, 5, c.verdict);
+		SetVerdictCell(checks_view, row, 6, c.verdict_60s);
 		if(QString::fromStdString(c.fig) + "|" + QString::fromStdString(c.usage) == selected_check)
 			select_row = row;
 	}
@@ -449,6 +467,7 @@ void EDIScopeQtFIGWindow::Refresh() {
 		SetCell(figs_view, row, 4, QString::fromStdString(StringTools::FormatByteSize(f.bytes)), true);
 		SetCell(figs_view, row, 5, Interval(f.max_gap_ms), true);
 		SetVerdictCell(figs_view, row, 6, f.verdict);
+		SetVerdictCell(figs_view, row, 7, f.verdict_60s);
 	}
 	FitColumns(figs_view);
 
@@ -506,7 +525,11 @@ void EDIScopeQtFIGWindow::RefreshDetail() {
 		SetCell(entities_view, row, 5, e.count ? Interval(e.since_last_ms) : QString(), true);
 		SetCell(entities_view, row, 6, e.unmeasurable ? QString::number(e.unmeasurable) : QString(), true);
 		SetVerdictCell(entities_view, row, 7, e.verdict);
-		SetCell(entities_view, row, 8, QString::fromStdString(e.state));
+		SetVerdictCell(entities_view, row, 8, e.verdict_60s);
+		QString state = QString::fromStdString(e.state);
+		if(e.no_longer_signalled && e.last_seen)
+			state += ", last seen " + QDateTime::fromSecsSinceEpoch(e.last_seen).toString("HH:mm:ss");
+		SetCell(entities_view, row, 9, state);
 	}
 	entities_view->clearSelection();
 	for(int row = 0; row < entities_view->rowCount(); row++)

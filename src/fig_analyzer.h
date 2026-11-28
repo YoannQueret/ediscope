@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <ctime>
 #include <deque>
+#include <list>
 #include <map>
 #include <mutex>
 #include <chrono>
@@ -99,8 +100,11 @@ struct FIG_ANALYSIS_ENTITY {
 	double avg_gap_ms;
 	double max_gap_ms;		// largest interval measured, including the current one (since_last_ms)
 	uint64_t unmeasurable;	// intervals not measurable (spanning missing data), including the current one
-	FIGVerdict verdict;
-	std::string state;		// e.g. "no start of database"
+	FIGVerdict verdict;		// since the start of the analysis
+	FIGVerdict verdict_60s;	// over the last 60 s
+	bool no_longer_signalled;	// not seen for 10 nominal intervals: out of its check's verdict
+	time_t last_seen;		// wall clock, when last seen
+	std::string state;		// e.g. "no start of database", "no longer signalled"
 	FIGHistogram histogram;	// of the completed intervals (not the current one)
 };
 
@@ -110,8 +114,10 @@ struct FIG_ANALYSIS_CHECK {
 	std::string requirement;	// e.g. "all information at least every 2 minutes"
 	double nominal_ms;
 	std::vector<FIG_ANALYSIS_ENTITY> entities;
-	double worst_gap_ms;		// over all entities
-	FIGVerdict verdict;			// worst over all entities
+	double worst_gap_ms;		// over all entities still signalled
+	FIGVerdict verdict;			// worst over all entities still signalled (or events), since the start
+	FIGVerdict verdict_60s;		// the same over the last 60 s
+	int no_longer_signalled;	// entities no longer signalled
 	bool burst;					// verdicts come from the events (CEI, announcements) instead of entities
 	int events;					// number of events, for a burst check
 	FIGHistogram histogram;		// all entities (or events) together
@@ -124,7 +130,8 @@ struct FIG_ANALYSIS_FIG {
 	uint64_t bytes;
 	double rate_per_s;
 	double max_gap_ms;			// between two occurrences of this FIG, whatever their content
-	FIGVerdict verdict;			// worst of its checks, NONE if no requirement applies
+	FIGVerdict verdict;			// worst of its checks (FIG 1/n, 2/n: of its own entities), NONE if no requirement applies
+	FIGVerdict verdict_60s;		// the same over the last 60 s
 };
 
 struct FIG_ANALYSIS_EVENT {
@@ -136,7 +143,7 @@ struct FIG_ANALYSIS_EVENT {
 	std::string requirement;
 	int repetitions;
 	double span_ms;				// first to last repetition
-	double max_gap_ms;
+	double max_gap_ms;			// longest interval, the silence up to the end of the window included
 	bool complete;				// its window is over (else still collecting)
 	FIGVerdict verdict;
 	std::string note;
@@ -175,6 +182,9 @@ private:
 		double verdict_gap_ms = 0;	// largest interval for the verdict (reconfiguration allowance applied)
 		FIGHistogram histogram;
 		bool continuation = false;	// database key seen in a continuation (C/N = 1)
+		time_t last_seen = 0;		// wall clock
+		std::deque<std::pair<double, double>> recent;	// (end, interval for the verdict) of the intervals ended in the last 60 s
+		double last_closed_ms = -1;	// interval for the verdict of the last ended interval
 	};
 
 	struct Check {
@@ -211,6 +221,8 @@ private:
 		bool complete;
 		bool judged;		// false: can't be judged (see note)
 		std::string note;
+		int after_window = 0;		// CEI: repetitions after the window (not judged)
+		double after_window_last_ms = 0;
 	};
 
 	// announcement switching state of one cluster (FIG 0/19) or OE cluster (FIG 0/26)
@@ -218,6 +230,7 @@ private:
 		bool active = false;
 		uint16_t asw = 0;
 		bool new_flag = false;	// of the last occurrence
+		bool seen = false;		// at all since the start of the analysis
 		double start_ms = 0;	// of the current announcement
 		Event *start_event = nullptr;	// while its burst window is open
 		Event *end_event = nullptr;
@@ -263,7 +276,7 @@ private:
 	uint64_t fig_bytes;
 	std::map<std::string, Fig> figs;		// "FIG 0/1" -> stats
 	std::map<std::string, Check> checks;	// check id -> check
-	std::deque<Event> events;				// oldest first
+	std::list<Event> events;				// oldest first (a list: open events are pointed to)
 	std::map<std::pair<std::string, uint64_t>, Event*> open_cei;	// (check, key) -> its open CEI event
 	std::map<std::pair<std::string, uint64_t>, Cluster> clusters;	// (FIG, entity) -> state
 	std::map<uint64_t, int> service_components;	// (P/D, SId) -> number of components (FIG 0/2)
@@ -274,8 +287,11 @@ private:
 	void Continuation(const std::string& check_id, uint64_t key, const std::string& name);
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
 	void Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag);
-	Event& OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms);
+	Event& OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms, bool already_running);
 	void AddToEvent(Event& event);
+	void ShortenWindow(Event& event, const std::string& reason);
+	void TrimEvents(const std::string& check_id);
+	void ForgetEvent(const Event *event);
 	void CloseExpiredEvents();
 
 	int FrameIndex(int dlfc, int fct, int fp, int& modulus);
@@ -292,8 +308,10 @@ private:
 
 	static double OKLimit(double nominal_ms);
 	static double DegradedLimit(double nominal_ms);
+	static double NoLongerSignalledLimit(double nominal_ms);
 	static FIGVerdict PeriodicVerdict(double max_gap_ms, bool has_closed_gap, double nominal_ms);
-	static FIGVerdict EventVerdict(const Event& event);
+	double EventMaxGap(const Event& event) const;
+	FIGVerdict EventVerdict(const Event& event) const;
 public:
 	FIGAnalyzer();
 

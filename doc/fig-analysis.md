@@ -1,0 +1,489 @@
+# FIG analysis
+
+How EDIScope's FIG analysis (`Tools > FIG Analysis`) measures the repetition of every FIG in the
+FIC and judges it against the repetition rates of the standards.
+
+This document is the reference for the analysis. The changes decided after the review of November
+2026 are all implemented; they were done in five steps, which some sections still mention:
+
+  1. robustness of the input path,
+  2. time base,
+  3. 96 ms transmission frames,
+  4. FIG decoding and entities,
+  5. verdicts.
+
+Each section gives its status ("implemented": the code works as described).
+
+The code is in `src/fig_analyzer.cpp` / `.h` (the analysis) and `src/ediscope_qt_fig.cpp` / `.h`
+(the window).
+
+
+## 1. Standards
+
+| Document | Used for |
+|---|---|
+| ETSI TS 103 176 V2.6.1, clause 4 and table 1 | Nominal repetition rates, the "one third" minimum rate, bursts (CEI, announcements) |
+| ETSI EN 300 401 V2.1.1, clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
+| ETSI EN 300 401 V2.1.1, clause 6.1 | MCI signalled in every 96 ms period, reconfiguration |
+| ETSI EN 300 401 V2.1.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI) |
+| ETSI TS 102 693, ETSI EN 300 799 | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
+
+TS 103 176 clause 4 states the rule behind all verdicts: the nominal rates should be met, and
+"the actual repetition rates (...) shall not fall below one third of the nominal rates".
+
+
+## 2. What is analysed
+
+*Status: implemented, except where noted.*
+
+- Every FIB of the FIC of every frame, as received: from the EDI `deti` TAG item, or from the
+  ETI(NI) frame. The analysis works on the FIC alone, next to (and independently of) the FIC
+  decoder used for the display.
+- Each FIB is checked with its CRC. A FIB with a wrong CRC is not analysed and is counted as a FIB
+  CRC error.
+- Each FIG of a valid FIB is counted:
+  - at FIG level (FIG type/extension, whatever its content): count, rate, bytes, longest
+    interval;
+  - per **entity** for the FIGs covered by a requirement: each sub-channel for FIG 0/1, each
+    service for FIG 0/2, each database key for FIG 0/6, ... (section 5). The requirements are
+    phrased per entity, so they are judged per entity.
+- The analysis starts when the FIG Analysis window is opened (or right away when a source starts
+  while the window is open). It then runs until the source changes, whether the window stays open
+  or not. `Reset` starts it again from scratch.
+
+**Implemented (step 1):** the analysis is fed on **reception** of each frame, before EDI frames
+are scheduled for playback. A frame received too late to be played (its timestamp already past) is
+still analysed: the analysis covers what is on the wire, independently of the player. The same
+goes for an ETI frame whose ERR field or main stream CRC makes the player discard it: its FIBs are
+analysed, each FIB having its own CRC.
+
+Also implemented in step 1, so that every frame received reaches the analysis:
+
+- PFT (EDI over UDP): the fragments left over once a packet has been rebuilt with FEC are ignored,
+  and only the packets well behind the newest one are discarded, so packets still being assembled
+  are no longer lost when the multiplexer interleaves fragments (before: up to 6.7 % lost with no
+  network loss). A packet already rebuilt (the last 64) is not rebuilt a second time when its
+  fragments arrive again, e.g. over a second network path.
+- TCP and stdin (Linux): a live input is read unbuffered, so a frame is no longer held back in the
+  stdio buffer until the next one arrives (before: about 24 ms of delay, more after a network
+  stall, enough to get a frame dropped as late).
+- ETI: duplicates are told by the frame counter (FCT) instead of the frame sync word, so one
+  missing frame no longer costs two. A false sync (the FSYNC pattern within other data) is told by
+  the header CRC and skipped, so the frame that follows is no longer lost.
+- Malformed input is rejected instead of crashing or stalling the reception: an empty or
+  truncated PFT packet, an AF packet whose length is absurd or doesn't match its datagram (the
+  reception then resyncs on the next packet), TAG items running past their packet, an ETI frame
+  length (FL) or sub-channel sizes running past the frame, a truncated FIG 0/18.
+
+
+## 3. Time base
+
+### 3.1 Frame index
+
+*Status: implemented (step 2).*
+
+Each FIC is dated by the frame counter carried in the stream with it, not by the order in which it
+reaches the analysis:
+
+| Source | Frame index `c` | Modulus `M` | Wraps every |
+|---|---|---|---|
+| EDI | DLFC = 250 × FCTH + FCT (`deti` header: FCTH = bits b4..b0 of the first byte, FCT = second byte) | 5000 | 120 s |
+| ETI | the CIF count modulo 1000, from FCT (CIF count mod 250, FC field) and FP (CIF count mod 8, FC field) | 1000 | 24 s |
+| ETI, FP not following the CIF count | FCT alone | 250 | 6 s |
+
+FP is taken as the CIF count modulo 8, as it is on every stream checked (4 EDI captures and 3 live
+multiplexes). If it turns out not to be (FCT one frame on but FP not, or FCT and FP of different
+parity), FCT is used alone from then on, with a message in the log.
+
+The CIF count carried by FIG 0/0 (EN 300 401 clause 6.4.1, modulus 5000) is the one of the frame
+carrying it, and is used as a cross-check: a FIG 0/0 whose CIF count doesn't match the frame index
+(modulo `M`) is counted as a mismatch, the sign of a multiplexer or converter bug. The mismatches
+counted against FCT and FP are discarded if FP then turns out not to follow the CIF count.
+
+From one FIC to the next, with `d = (c − c_previous) mod M`:
+
+| `d` | Meaning | Handling |
+|---|---|---|
+| 1 | next frame | normal |
+| 0 | duplicate (e.g. a redundant UDP path) | dropped, counted |
+| 2 to M/2 | `d − 1` frames missing | time advances by `d` frames; the lost frames are counted; a **discontinuity** is recorded |
+| above M/2 | late or out-of-order frame | dropped, counted |
+
+A gap longer than one wrap (e.g. a long outage) is sized with the time elapsed on the steady clock
+since the previous frame: the advance is the value congruent to `d` modulo `M` that is closest to
+that time. While frames come in at their pace (or faster, from a file) this is exactly the table
+above; after an outage of `Δt`, `round((Δt − d × 24 ms) / (M × 24 ms))` whole wraps are added.
+
+If 8 frames in a row are dropped as duplicates or out of order, the frame index itself has jumped
+(e.g. a file made of several recordings): the analysis resyncs on it, the time elapsed being all
+there is to size the gap, and records a discontinuity.
+
+A reconnection of a TCP source is signalled to the analysis: the next frame is recorded as a
+discontinuity, even when no frame is missing or no frame index is available. Without any frame
+index, each FIC counts as the next frame.
+
+### 3.2 Time of a FIB
+
+*Status: implemented (step 3).*
+
+EN 300 401 V2.1.1 knows only transmission mode I: a transmission frame lasts 96 ms and carries 4
+CIFs and 12 FIBs (FIBs 0-2 for CIF 4r, 3-5 for CIF 4r+1, 6-8 for CIF 4r+2, 9-11 for CIF 4r+3, clause
+5.1). All 12 FIBs are transmitted together, in the three FIC symbols at the start of the
+transmission frame.
+
+So the time that matters is the **transmission frame**: an occurrence is dated by its transmission
+frame `T = ⌊CIF count / 4⌋`, aligned on the CIF count (CIF count mod 4 = 0 starts a transmission
+frame). The alignment comes from the frame index (DLFC, or FCT and FP: their moduli are multiples
+of 4); with FCT alone (modulus 250, not a multiple of 4), from the CIF count of FIG 0/0. On every
+stream checked, FIG 0/0 is in the first FIB of the frame with DLFC mod 4 = 0, i.e. at the start of
+the transmission frame. Intervals are whole numbers of transmission frames, i.e. multiples of 96 ms.
+The position of a FIG among the 12 FIBs of its transmission frame is not taken into account (nor
+shown).
+
+This replaces the former timing (24 ms per CIF plus 8 ms per FIB, with an 8 ms tolerance), which
+came from the ETI layout, not from what a receiver gets on air: a multiplexer sending a FIG in every
+transmission frame, at a position varying within it, got intervals of 104 or 112 ms, hence false
+DEGRADED verdicts.
+
+Missing data (3.3) is also counted per transmission frame: an entity seen in a transmission frame
+is seen there, whatever else is missing in it; an interval spans missing data if a transmission
+frame strictly between its two occurrences has some.
+
+### 3.3 Missing data
+
+*Status: implemented (step 2).*
+
+With a correct time base, missing data (lost frames, FIBs with a wrong CRC, discontinuities) can
+only **lengthen** a measured interval, never shorten it: it can cause a false DEGRADED or FAIL, but
+no false OK. Therefore:
+
+- an interval within its limit (the OK limit) stays OK, even across missing data;
+- an interval beyond its limit that spans missing data is judged on its **parts certainly free of
+  missing data**: from the occurrence to the first missing data, and from the last missing data to
+  the next occurrence (or to now, for the current interval). The longer of the two is a guaranteed
+  minimum of the real interval: if it exceeds the limit, the interval is judged with that value;
+- otherwise the interval is **not measurable (data missing)**: it is counted as such, with no
+  effect on the verdict, the statistics or the histogram;
+- a burst (section 6) whose window contains missing data is "not judged (data missing)".
+
+So an entity that stops being sent right after a CRC error is still caught, from the end of the
+missing data on. Missing data is remembered for 30 minutes; an interval reaching further back is
+taken as possibly spanning some.
+
+
+## 4. Counters
+
+*Status: implemented.*
+
+The window's summary shows, since the start of the analysis (the counts of problems in bold and in
+the warning colour when not zero):
+
+- observation time (real time, from the frame index: lost frames included);
+- frames analysed, frames lost, duplicates dropped, out-of-order frames dropped, discontinuities
+  (lost frames, reconnections, jumps of the frame index);
+- FIG 0/0 CIF count mismatches (3.1), only when there are any;
+- malformed fields (5.1), only when there are any;
+- FIBs, FIB CRC errors;
+- FIC load: the share of the FIB data field carrying FIGs (vs. end marker and padding);
+- services and service components (FIG 0/2), with what the FIC capacity allows according to TS 103
+  176 clause 4 (up to 20 components: nominal rates achievable; around 40: about half; around 60:
+  about a third, the minimum allowed).
+
+Services that are no longer signalled (section 7.3) are not counted.
+
+
+## 5. Checks and entities
+
+### 5.1 Periodic checks
+
+*Status: implemented.*
+
+| Check | FIG | Entity | Nominal | Requirement (TS 103 176) |
+|---|---|---|---|---|
+| MCI, ensemble information | 0/0 | the ensemble | 96 ms (per transmission frame) | every 96 ms |
+| MCI, per sub-channel | 0/1 | SubChId | 96 ms (per transmission frame) | every 96 ms |
+| MCI, per service | 0/2 | P/D + SId | 96 ms (per transmission frame) | every 96 ms |
+| MCI, per packet mode component | 0/3 | SCId | 96 ms (per transmission frame) | every 96 ms |
+| MCI, configuration information | 0/7 | the ensemble | 96 ms (per transmission frame) | every 96 ms |
+| MCI, FEC per packet mode sub-channel | 0/14 | SubChId | 96 ms (per transmission frame) | every 96 ms |
+| MCI, per programme service component | 0/8 (P/D = 0) | SId + SCIdS | 1 s | at least every 1 s (see 9.2) |
+| MCI, per data service component | 0/8 (P/D = 1) | SId + SCIdS | 1 s | at least every 1 s |
+| MCI, user applications per component | 0/13 | P/D + SId + SCIdS | 1 s | at least every 1 s |
+| SI, language per component | 0/5 | SubChId, FIDCId or SCId | 1 s | once per second |
+| SI, country, LTO and international table | 0/9 | the ensemble | 1 s | once per second |
+| SI, date and time | 0/10 | the ensemble | 1 s | once per second |
+| SI, programme type per service | 0/17 | SId | 1 s | once per second |
+| SI, announcement support per service | 0/18 | SId | 1 s | once per second |
+| SI, service component information | 0/20 | SId + SCIdS | 1 s | once per second, while signalled |
+| SI, OE announcement support | 0/25 | SId | 1 s | once per second |
+| SI, labels | 1/0, 1/1, 1/4, 1/5, 1/6 | the labelled ensemble, service, component or X-PAD application | 1 s | once per second |
+| SI, extended labels | 2/x | as FIG 1, plus the segment | 1 s | once per second |
+| Linkage set activation state | 0/6 | P/D + S/H + ILS + LSN | 10 s | at least every 10 seconds |
+| Service linking database | 0/6 | P/D + S/H + ILS + LSN | 2 min | all information at least every 2 minutes |
+| Frequency information database | 0/21 | OE + Id + R&M | 2 min | all information at least every 2 minutes |
+| OE services database | 0/24 | OE + P/D + SId | 2 min | all information at least every 2 minutes |
+| Announcement continuation | 0/19 / 0/26 | the cluster (0/26: OE cluster + target SId) | 1 s | once per second |
+
+Notes:
+
+- **Current configuration only.** For the MCI FIGs, a FIG with C/N = 1 describes the *next*
+  configuration and is not counted. For the FIG 0 extensions where C/N and OE are reserved (Rfu)
+  except FIG 0/19 and 0/26, a FIG with either flag set is not counted either (it would signal an
+  unknown feature). FIG 0/6, 0/21 and 0/24 use C/N for the database (5.2) and OE for other
+  ensembles.
+- **One occurrence per transmission frame** (implemented, step 3): an entity appearing several
+  times in the same transmission frame counts once, so duplicates neither shorten intervals nor
+  inflate burst counts. The FIGs tab still counts every FIG sent (count, rate, bytes).
+- **Entity keys** (implemented, step 4): keys keep every identifying field in full (32-bit SIds
+  included), so two entities can never be merged. Formerly, 32-bit SIds differing only in some
+  bits could share a key.
+- **Per-service entities** (implemented, step 4): FIG 0/20 (P/D + SId + SCIdS) and FIG 0/25 (SId)
+  are counted per service; formerly each was a single "(any)" entity. FIG 1/6 and 2/6 (P/D + SId
+  + SCIdS + X-PAD application type) and FIG 1/4 and 2/4 (P/D + SId, 16 or 32 bits, + SCIdS) get
+  their full identifiers; formerly FIG 1/6 and 2/6 were merged, and FIG 2/4 read a 16-bit SId only.
+- **FIG 0/20 is temporary signalling** (TS 103 176 annex C): it is judged while signalled; when it
+  stops, its entities become "no longer signalled" (7.3), not FAIL - the current interval of its
+  entities is not judged, only the intervals between their occurrences.
+- **Truncated fields** (implemented, step 4): a field cut short by the end of its FIG is not
+  counted (it cannot be decoded reliably), and is counted as a malformed field (section 4); the
+  rest of the FIG is skipped. Every field is checked in full, its optional parts included (e.g.
+  FIG 0/13 user applications, FIG 0/20 transfer SId/EId, FIG 1 label and character flags).
+- **EN 300 401 V1:** a few bits reserved in V2 had a meaning in V1: the 5-bit number of clusters
+  of FIG 0/18 (3 bits after 5 Rfa bits in V2), the Region flag of FIG 0/19, the L and CC flags of
+  FIG 0/17. They are read as in V1, which is right for both versions since V2 sets them to zero.
+
+### 5.2 Databases: FIG 0/6, 0/21, 0/24
+
+*Status: implemented (step 4).*
+
+These FIGs use the C/N flag for the Service Information Version (SIV) signalling of EN 300 401
+clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N = 1 a
+**continuation**. TS 103 176 requires exactly one start of database per key (clauses 5.2.2, 5.3.2,
+5.4.2), and receivers wait for it.
+
+- **Cycle of a key:** one occurrence per field carrying the key in a **C/N = 0** FIG (FIG 0/6: long
+  form; FIG 0/21: FI list with a frequency list; FIG 0/24: Number of EIds ≠ 0). This measures the
+  "all information at least every 2 minutes" cycle. Several FI lists of the same key in the same
+  FIG count once.
+- **Continuations** (C/N = 1) are not cycle occurrences. A key seen only in continuations, never
+  with a start of database, is reported as a finding (state "no start of database"): receivers
+  following the standard ignore it. As the analysis may start in the middle of a cycle, it is
+  judged like the wait for a first occurrence, from the start of the analysis: Observing up to
+  2 minutes, then Degraded, Not compliant after 6 minutes. Once its start of database comes, it is
+  an ordinary key.
+- **Activation state** (FIG 0/6): any long form, or a short form with C/N = 1 (control function).
+- **CEI** (change event indication): FIG 0/6 short form, FIG 0/21 FI list without frequencies,
+  FIG 0/24 with 0 EIds, each **with C/N = 0**. With C/N = 1 it is a control function, not a CEI,
+  and is not counted.
+
+Not verified: that every Id of a continuation recurs within 2 minutes. Only the start of database
+of each key is measured.
+
+### 5.3 Announcements: FIG 0/19, 0/26
+
+*Status: implemented.*
+
+- **Entity:** FIG 0/19: the cluster; FIG 0/26: the OE cluster **and** the target SId (an alarm
+  can be signalled for several other ensembles at once, each with its own target). Every field of
+  a FIG is decoded (formerly FIG 0/26 read only the first one).
+- **Start:** the ASw flags of an entity become non-zero, or the **New flag** is set again while
+  they are (a new announcement of the same type(s) right after the previous one, without an end).
+- **End:** the ASw flags become all zero.
+- **Change** of the ASw flags during an announcement is forbidden (TS 103 176 clause 7.2.5): it is
+  reported as a finding (the note of the event) and judged as a new start.
+- The C/N and OE flags are reserved for these FIGs and not taken into account.
+
+
+## 6. Bursts
+
+*Status: implemented.*
+
+| Burst | FIG | Nominal | Window |
+|---|---|---|---|
+| CEI | 0/6, 0/21, 0/24 | once per second | 5 s |
+| Start of announcement | 0/19, 0/26 | 10 times per second | 5 s |
+| End of announcement | 0/19, 0/26 | 10 times per second | 2 s |
+
+A burst is an **event**, judged when its window is over:
+
+- **Repetitions:** at least the nominal number over the window (e.g. 50 for a start of
+  announcement), with the "one third" rule for DEGRADED (half a repetition of rounding).
+- **Intervals:** the longest interval between two repetitions, **including the silence from the
+  last repetition to the end of the window** (to now while the window is open), so that a burst
+  that stops early doesn't score better than one that slows down. Same thresholds as the periodic
+  checks. The longest interval shown for an event includes that silence.
+- **Short windows:** the window ends earlier when the burst legitimately ends: a start of
+  announcement when the announcement ends (a 1 s announcement is judged on 1 s) or when a new one
+  starts on the same entity (New flag, change of the ASw flags), an end of announcement when the
+  next announcement starts on the same entity. The expected repetitions scale with the actual
+  window, and the note of the event says so.
+- **CEI lasting longer than required:** repetitions after the window belong to the same event as
+  long as they follow each other within 3 nominal intervals (3072 ms); only a pause longer than
+  that starts a new event. They are not judged (sending more than required is not penalised) and
+  are mentioned in the note of the event.
+- **Already running:** signalling already in progress when the analysis starts cannot be judged
+  as a burst ("already in progress when the observation started", verdict —):
+  - a burst first seen within its first nominal interval of the analysis (CEI: 1056 ms; start or
+    end of announcement: 192 ms) may have started before;
+  - an announcement first seen with the New flag clear (ongoing announcement) within the first
+    continuation interval (once per second, up to 3072 ms) is one already running. Seen later
+    with the New flag clear, it can only be a new announcement from a multiplexer not setting the
+    New flag (an ongoing one would have been seen in continuation within that time): it is judged.
+- **Missing data** inside the window: "not judged (data missing)" (3.3).
+
+The last 100 events of each check are kept, so that a flood on one check doesn't evict the
+others'.
+
+
+## 7. Verdicts
+
+### 7.1 Levels
+
+Each entity, check, FIG and event gets a verdict, shown with a symbol as well as a colour:
+
+| Verdict | Symbol | Meaning |
+|---|---|---|
+| OK | ✓ | at the nominal rate |
+| Degraded | ~ | slower than nominal, but not below one third of it (the minimum allowed) |
+| Not compliant | ✗ | below one third of the nominal rate |
+| Observing | … | not enough data yet (one occurrence, not overdue) |
+| — | | nothing to judge (no requirement, not measurable, already in progress) |
+
+A check takes the worst verdict of its entities (or events); a FIG takes the worst of its checks.
+
+### 7.2 Periodic thresholds
+
+*Status: implemented.*
+
+An entity's interval is the number of transmission frames between two occurrences, times 96 ms
+(3.2). With the nominal interval `N`:
+
+| | Limit |
+|---|---|
+| OK | interval ≤ `N` rounded up to whole transmission frames |
+| Degraded | interval ≤ `3 × N` rounded up to whole transmission frames |
+| Not compliant | beyond |
+
+| Nominal | OK up to | Degraded up to |
+|---|---|---|
+| 96 ms | 96 ms: present in every transmission frame | 288 ms: at most 2 transmission frames without it |
+| 1 s | 1056 ms (11 transmission frames) | 3072 ms (32 transmission frames) |
+| 10 s | 10.08 s (105 transmission frames) | 30.048 s (313 transmission frames) |
+| 2 min | 120 s (1250 transmission frames) | 360 s (3750 transmission frames) |
+
+- The **current interval** (since the last occurrence) counts as soon as it exceeds a limit: a FIG
+  that stops being sent is caught without waiting for its next occurrence.
+- **Wait for the first occurrence** (checks of 10 s and 2 min): the time from the start of the
+  analysis to an entity's first occurrence counts as an interval, since the entity was missing at
+  least that long, **but only if it is within the degraded limit**. An entity first seen later is
+  considered new (e.g. a linkage set added by a reconfiguration) and judged from its next interval
+  on.
+- **Reconfiguration:** EN 300 401 clause 6.1 lets the complete current configuration be
+  signalled only once over two 96 ms periods while the next configuration is being signalled. While
+  MCI with C/N = 1 is seen (FIG 0/1, 0/2, 0/3, 0/4, 0/7, 0/8, 0/13 or 0/14 with C/N = 1, since the
+  previous occurrence of the entity), an MCI interval of 2 transmission frames is OK. The interval
+  itself is shown as measured (192 ms); only the verdict takes the allowance into account.
+- The limits of the bursts (6) are rounded the same way: "10 times per second" is OK up to 192 ms
+  (2 transmission frames: a FIG sent exactly every 100 ms is now and then 2 transmission frames
+  apart), Degraded up to 384 ms; the number of repetitions still has to reach the nominal one (50
+  over 5 s).
+
+### 7.3 Entities no longer signalled
+
+*Status: implemented.*
+
+An entity not seen for **10 times its nominal interval** is marked **no longer signalled** (e.g.
+about 1 s for MCI, 10 s for SI, 20 min for databases):
+
+- it is shown as such, with the time it was last seen, and its statistics are kept;
+- it no longer counts in its check's verdicts (nor in its worst interval; for FIG 0/2, nor in the
+  services counted), and its pending interval is discarded; its own "since start" verdict still
+  shows its intervals before it disappeared;
+- if it comes back, it is judged again from its next interval (the absence isn't an interval), and
+  an event "Signalled again after X" is listed in the Events tab.
+
+Between 3 and 10 nominal intervals it is overdue, hence Not compliant, like any entity - as long as
+it is: once no longer signalled, the verdicts no longer take it into account. The time since the
+last occurrence is measured as in 3.3: an absence that might be due to missing data doesn't make an
+entity no longer signalled.
+
+### 7.4 Since start and last 60 s
+
+*Status: implemented.*
+
+Every verdict of an entity, a check or a FIG is given twice (an event is judged once, at the end of
+its window):
+
+- **Since start:** the worst seen since the start of the analysis. A single long interval keeps
+  it Degraded or Not compliant until `Reset`: this is the audit view.
+- **Last 60 s:** from the intervals ended in the last 60 seconds and the current one. It shows
+  the present state, e.g. once a temporary problem is over.
+
+For the checks of 10 s and 2 min, a 60 s window holds few intervals: the "last 60 s" verdict is
+then based on the current interval and the last ended one. For a burst check, "last 60 s" covers
+the events still open or whose window ended in the last 60 seconds. An entity no longer signalled
+has no "last 60 s" verdict.
+
+
+## 8. The window
+
+*Status: implemented.*
+
+- **Summary:** observation time and counters (section 4), with the FIC capacity note.
+- **Repetition (ETSI):** one row per check that has seen something: FIG, usage, requirement, what
+  was measured (with the number of entities no longer signalled), worst interval, verdicts since
+  start and over the last 60 s. Selecting a check shows:
+  - for a periodic check, its entities: repetitions, minimum/average/maximum interval, time since
+    the last occurrence, number of intervals not measurable (3.3; the current one included),
+    verdicts since start and over the last 60 s, state ("no start of database", "no longer
+    signalled, last seen hh:mm:ss");
+  - for a burst check, its events;
+  - the distribution (histogram) of the intervals, for the check or the selected entity/event, in
+    classes relative to the nominal interval: ≤ 1×, ≤ 1.5×, ≤ 2×, ≤ 3× (the minimum allowed), ≤ 5×,
+    ≤ 10×, beyond, each limit rounded up to whole transmission frames as for the verdicts (so for
+    96 ms, the 1.5× and 2× classes share the same limit, 192 ms, and the 2× class stays empty). The
+    current interval is not counted.
+- **FIGs:** every FIG seen, whatever its content: count, rate, bytes, longest interval, verdicts of
+  its checks (since start, last 60 s); FIG 1/n and 2/n rows show the verdicts of their own entities
+  only (e.g. FIG 1/1 those of the service labels).
+- **Events:** every burst, most recent first, and every entity signalled again (7.3): time, FIG,
+  entity, event, requirement, repetitions, span, longest interval, verdict, note.
+
+The columns widen to fit their content. Intervals are shown in ms up to 10 s (e.g. 1056 ms, a limit
+in whole transmission frames, rather than a rounded "1.1 s"), in seconds up to 1 minute, then in
+minutes. Times shown are local times when processed (for a file: when replayed, not when recorded).
+
+
+## 9. Interpretations and choices
+
+### 9.1 One third of the nominal rate
+
+TS 103 176 clause 4 allows the rates to fall to one third of nominal when the FIC is loaded. It is
+applied to every requirement, including those EN 300 401 phrases as a floor ("not less frequently
+than once per second" for FIG 0/8 of data components and FIG 0/13; "at least every 2 minutes" for
+the databases). With a strict reading, anything beyond the nominal interval of those would be Not
+compliant instead of Degraded. The lenient reading is kept, and stated in the window.
+
+### 9.2 FIG 0/8
+
+TS 103 176 clause 4 asks for FIG 0/8 every 96 ms, except for data service components (1 s), but the
+compliant example of its annex F signals FIG 0/8 for every component at 1 s. Annex F is followed: 1
+s for all components. Programme and data service components are told apart by the P/D flag of the
+FIG (16-bit or 32-bit SId), not by the type of the component.
+
+### 9.3 Every 96 ms
+
+EN 300 401 clause 6.1: "The complete MCI for one configuration shall normally be signalled in a 96ms
+period". MCI is therefore judged per 96 ms transmission frame (7.2): an MCI entity must be present in
+every transmission frame, whatever its position among the 12 FIBs.
+
+
+## 10. Not covered
+
+- FIG 0/4 (conditional access, MCI) and FIG types 3 to 7 are listed in the FIGs tab, without a
+  requirement.
+- The next configuration (MCI with C/N = 1) is not checked, apart from its effect on the current
+  configuration during a reconfiguration (7.2).
+- The completeness of database continuations (5.2).
+- Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
+  401 V1).
