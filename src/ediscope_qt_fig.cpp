@@ -77,6 +77,22 @@ static void FitColumns(QTableWidget *table) {
 	}
 }
 
+// the event tables: as FitColumns, with some room between the columns (their cells hold two lines of
+// text, without the separation a single short value per cell gives)
+static void FitEventColumns(QTableWidget *table) {
+	if(!table->rowCount())
+		return;
+	for(int column = 0; column < table->columnCount() - 1; column++) {
+		int width = table->columnWidth(column);
+		table->resizeColumnToContents(column);
+		table->setColumnWidth(column, std::max(width, table->columnWidth(column) + 20));
+	}
+}
+
+// the event tables' item data (see FillEvents)
+static const int ROLE_EVENT_KEY = Qt::UserRole;
+static const int ROLE_NOTE_LINE = Qt::UserRole + 1;	// the note line of an event (not the event's own)
+
 static QString Interval(double ms) {
 	return QString::fromStdString(FIGAnalyzer::FormatInterval(ms));
 }
@@ -255,9 +271,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	entities_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	entities_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	detail_stack->addWidget(entities_view);
-	check_events_view = CreateTable({"Time", "Entity", "Event", "Repetitions", "Span", "Max interval", "Verdict", "Note"}, detail_stack);
-	check_events_view->setSelectionMode(QAbstractItemView::SingleSelection);
-	check_events_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+	check_events_view = CreateEventsTable(detail_stack);
 	detail_stack->addWidget(check_events_view);
 	detail_row->addWidget(detail_stack, 1);
 
@@ -273,7 +287,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	});
 	connect(check_events_view, &QTableWidget::itemSelectionChanged, this, [this]() {
 		QList<QTableWidgetItem*> items = check_events_view->selectedItems();
-		selected_entity = items.isEmpty() ? QString() : check_events_view->item(items.first()->row(), 0)->data(Qt::UserRole).toString();
+		selected_entity = items.isEmpty() ? QString() : items.first()->data(ROLE_EVENT_KEY).toString();
 		RefreshHistogram();
 	});
 	splitter->addWidget(detail);
@@ -289,9 +303,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	tabs->addTab(figs_view, "FIGs");
 
 	// --- "Events" tab ---
-	events_view = CreateTable({"Time", "FIG", "Entity", "Event", "Requirement", "Repetitions", "Span", "Max interval", "Verdict", "Note"}, tabs);
-	events_view->setSelectionMode(QAbstractItemView::SingleSelection);
-	events_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+	events_view = CreateEventsTable(tabs);
 	tabs->addTab(events_view, "Events");
 
 	refresh_timer.setInterval(1000);
@@ -369,26 +381,84 @@ void EDIScopeQtFIGWindow::SetVerdictCell(QTableWidget *table, int row, int colum
 	table->setItem(row, column, item);
 }
 
-void EDIScopeQtFIGWindow::FillEvents(QTableWidget *table, const std::vector<FIG_ANALYSIS_EVENT>& events) {
-	bool full = table->columnCount() == 10;	// the "Events" tab, with FIG and requirement columns
-	table->setRowCount((int) events.size());
+// the events: a few columns, each event on two lines (time over FIG, event over entity, figures),
+// its note on a line of its own underneath, over the whole width - instead of a dozen columns
+QTableWidget* EDIScopeQtFIGWindow::CreateEventsTable(QWidget *parent) {
+	QTableWidget *table = CreateTable({"Time / FIG", "Event", "Measured", "Verdict"}, parent);
+	table->setSelectionMode(QAbstractItemView::SingleSelection);
+	table->setSelectionBehavior(QAbstractItemView::SelectRows);
+	// one background per event (its lines together), alternating from one event to the next
+	table->setAlternatingRowColors(false);
+	table->setWordWrap(true);
+	return table;
+}
+
+void EDIScopeQtFIGWindow::FillEvents(QTableWidget *table, const std::vector<FIG_ANALYSIS_EVENT>& events, bool full) {
+	table->clearSpans();
+	table->setRowCount(0);
+	QBrush alternate = table->palette().alternateBase();
 	for(size_t i = 0; i < events.size(); i++) {
 		const FIG_ANALYSIS_EVENT& e = events[i];
-		int row = (int) i, column = 0;
-		SetCell(table, row, column++, QDateTime::fromSecsSinceEpoch(e.time).toString("HH:mm:ss"), true);
-		table->item(row, 0)->setData(Qt::UserRole, EventKey(e));
-		if(full)
-			SetCell(table, row, column++, QString::fromStdString(e.fig));
-		SetCell(table, row, column++, QString::fromStdString(e.entity), true);
-		SetCell(table, row, column++, QString::fromStdString(e.event));
-		if(full)
-			SetCell(table, row, column++, QString::fromStdString(e.requirement));
+		QString key = EventKey(e);
+		int row = table->rowCount();
+		table->insertRow(row);
+
+		QString time_fig = QDateTime::fromSecsSinceEpoch(e.time).toString("HH:mm:ss") + "\n" + QString::fromStdString(e.fig);
+		QString event = QString::fromStdString(e.event) + "\n" + QString::fromStdString(e.entity) +
+				(full && !e.requirement.empty() ? " - " + QString::fromStdString(e.requirement) : QString());
 		// (not a burst, e.g. a reconfiguration: no repetitions nor intervals)
-		SetCell(table, row, column++, e.fixed ? QString() : QString::number(e.repetitions), true);
-		SetCell(table, row, column++, e.fixed ? QString() : Interval(e.span_ms), true);
-		SetCell(table, row, column++, !e.fixed && e.max_gap_ms > 0 ? Interval(e.max_gap_ms) : QString(), true);
-		SetVerdictCell(table, row, column++, e.complete || e.verdict == FIGVerdict::FAIL ? e.verdict : FIGVerdict::OBSERVING);
-		SetCell(table, row, column++, QString::fromStdString(e.note.empty() ? (e.complete ? "" : "burst in progress") : e.note));
+		QString measured;
+		if(!e.fixed) {
+			measured = QString("%1 rep. in %2").arg(e.repetitions).arg(Interval(e.span_ms));
+			if(e.max_gap_ms > 0)
+				measured += "\nlongest " + Interval(e.max_gap_ms);
+		}
+		SetCell(table, row, 0, time_fig, true);
+		SetCell(table, row, 1, event);
+		SetCell(table, row, 2, measured, true);
+		SetVerdictCell(table, row, 3, e.complete || e.verdict == FIGVerdict::FAIL ? e.verdict : FIGVerdict::OBSERVING);
+		for(int column = 0; column < table->columnCount(); column++) {
+			table->item(row, column)->setTextAlignment(Qt::AlignLeft | Qt::AlignTop);
+			table->item(row, column)->setData(ROLE_EVENT_KEY, key);
+			if(i % 2)
+				table->item(row, column)->setBackground(alternate);
+		}
+		table->resizeRowToContents(row);
+		table->setRowHeight(row, table->rowHeight(row) + 4);
+
+		QString note = QString::fromStdString(e.note.empty() ? (e.complete ? "" : "burst in progress") : e.note);
+		if(note.isEmpty())
+			continue;
+		int note_row = table->rowCount();
+		table->insertRow(note_row);
+		QTableWidgetItem *item = new QTableWidgetItem("↳ " + note);
+		item->setForeground(EDIScopeQtTheme::text_secondary);
+		item->setTextAlignment(Qt::AlignLeft | Qt::AlignTop);
+		item->setData(ROLE_EVENT_KEY, key);
+		item->setData(ROLE_NOTE_LINE, true);
+		item->setData(Qt::SizeHintRole, QSize(1, 1));	// no say in the width of the first column
+		if(i % 2)
+			item->setBackground(alternate);
+		table->setItem(note_row, 0, item);
+		table->setSpan(note_row, 0, 1, table->columnCount());
+		// its height: the note wrapped over the whole width
+		QRect bounds = QFontMetrics(item->font()).boundingRect(QRect(0, 0, std::max(200, table->viewport()->width() - 12), 10000),
+				Qt::TextWordWrap, item->text());
+		table->setRowHeight(note_row, bounds.height() + 8);
+	}
+}
+
+// the event with that key selected (its own line, not its note's)
+void EDIScopeQtFIGWindow::SelectEvent(QTableWidget *table, const QString& key) {
+	table->clearSelection();
+	if(key.isEmpty())
+		return;
+	for(int row = 0; row < table->rowCount(); row++) {
+		QTableWidgetItem *item = table->item(row, 0);
+		if(item && !item->data(ROLE_NOTE_LINE).toBool() && item->data(ROLE_EVENT_KEY).toString() == key) {
+			table->selectRow(row);
+			return;
+		}
 	}
 }
 
@@ -476,8 +546,13 @@ void EDIScopeQtFIGWindow::Refresh() {
 	FitColumns(figs_view);
 
 	// --- events ---
-	FillEvents(events_view, snapshot.events);
-	FitColumns(events_view);
+	QList<QTableWidgetItem*> selected_events = events_view->selectedItems();
+	QString selected_event = selected_events.isEmpty() ? QString() : selected_events.first()->data(ROLE_EVENT_KEY).toString();
+	events_view->blockSignals(true);
+	FillEvents(events_view, snapshot.events, true);
+	FitEventColumns(events_view);
+	SelectEvent(events_view, selected_event);
+	events_view->blockSignals(false);
 }
 
 void EDIScopeQtFIGWindow::RefreshDetail() {
@@ -504,12 +579,9 @@ void EDIScopeQtFIGWindow::RefreshDetail() {
 			if(e.fig == check->fig && e.requirement == check->requirement)
 				events.push_back(e);
 		check_events_view->blockSignals(true);
-		FillEvents(check_events_view, events);
-		FitColumns(check_events_view);
-		check_events_view->clearSelection();
-		for(int row = 0; row < check_events_view->rowCount(); row++)
-			if(check_events_view->item(row, 0)->data(Qt::UserRole).toString() == selected_entity)
-				check_events_view->selectRow(row);
+		FillEvents(check_events_view, events, false);
+		FitEventColumns(check_events_view);
+		SelectEvent(check_events_view, selected_entity);
 		check_events_view->blockSignals(false);
 		RefreshHistogram();
 		return;

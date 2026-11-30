@@ -85,7 +85,10 @@ private:
 	void RefreshHistogram();
 	static QString EventKey(const FIG_ANALYSIS_EVENT& e);
 	static void SetVerdictCell(QTableWidget *table, int row, int column, FIGVerdict verdict);
-	static void FillEvents(QTableWidget *table, const std::vector<FIG_ANALYSIS_EVENT>& events);
+	static QTableWidget* CreateEventsTable(QWidget *parent);
+	// full: the Events tab (with each event's requirement), else a burst requirement's own events
+	static void FillEvents(QTableWidget *table, const std::vector<FIG_ANALYSIS_EVENT>& events, bool full);
+	static void SelectEvent(QTableWidget *table, const QString& key);
 protected:
 	void closeEvent(QCloseEvent *event) override;
 	void showEvent(QShowEvent *event) override;

@@ -451,7 +451,7 @@ as much room as the main window); afterwards it keeps the size and position it i
     the last occurrence, number of intervals not measurable (3.3; the current one included),
     verdicts since start and over the last 60 s, state ("no start of database", "no longer
     signalled, last seen hh:mm:ss", "removed by the reconfiguration, last seen hh:mm:ss");
-  - for a burst check, its events;
+  - for a burst check, its events (laid out as in the Events tab);
   - the distribution (histogram) of the intervals, for the check or the selected entity/event, in
     classes relative to the nominal interval: ≤ 1×, ≤ 1.5×, ≤ 2×, ≤ 3× (the minimum allowed), ≤ 5×,
     ≤ 10×, beyond, each limit rounded up to whole transmission frames as for the verdicts (so for
@@ -461,8 +461,11 @@ as much room as the main window); afterwards it keeps the size and position it i
   its checks (since start, last 60 s); FIG 1/n and 2/n rows show the verdicts of their own entities
   only (e.g. FIG 1/1 those of the service labels).
 - **Events:** every burst, most recent first, every entity signalled again (7.3) and every
-  reconfiguration (5.4): time, FIG, entity, event, requirement, repetitions, span, longest interval
-  (these three left empty for a reconfiguration), verdict, note.
+  reconfiguration (5.4). Each event on two lines, in four columns: time and FIG; the event, and its
+  entity with the requirement; the repetitions over the span and the longest interval (empty for a
+  reconfiguration); the verdict. Its note, if any, on a line of its own underneath, over the whole
+  width. One background per event, alternating from one event to the next. A burst requirement's
+  own events (Repetition tab) are shown the same way, without the requirement.
 
 The columns widen to fit their content. Intervals are shown in ms up to 10 s (e.g. 1056 ms, a limit
 in whole transmission frames, rather than a rounded "1.1 s"), in seconds up to 1 minute, then in
