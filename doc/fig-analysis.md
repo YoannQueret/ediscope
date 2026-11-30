@@ -13,7 +13,7 @@ The code is in `src/fig_analyzer.cpp` / `.h` (the analysis) and `src/ediscope_qt
 |---|---|
 | ETSI TS 103 176 V2.6.1, clause 4 and table 1 | Nominal repetition rates, the "one third" minimum rate, bursts (CEI, announcements) |
 | ETSI EN 300 401 V2.1.1, clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
-| ETSI EN 300 401 V2.1.1, clause 6.1 | MCI signalled in every 96 ms period, reconfiguration |
+| ETSI EN 300 401 V2.1.1, clauses 6.1, 6.5 | MCI signalled in every 96 ms period, multiplex reconfiguration |
 | ETSI EN 300 401 V2.1.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI) |
 | ETSI TS 102 693, ETSI EN 300 799 | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
 
@@ -162,7 +162,8 @@ the warning colour when not zero):
   176 clause 4 (up to 20 components: nominal rates achievable; around 40: about half; around 60:
   about a third, the minimum allowed).
 
-Services that are no longer signalled (section 7.3) are not counted.
+Services that are no longer signalled (section 7.3) or removed by a reconfiguration (5.4) are not
+counted.
 
 
 ## 5. Checks and entities
@@ -198,7 +199,8 @@ Services that are no longer signalled (section 7.3) are not counted.
 Notes:
 
 - **Current configuration only.** For the MCI FIGs, a FIG with C/N = 1 describes the *next*
-  configuration and is not counted. For the FIG 0 extensions where C/N and OE are reserved (Rfu)
+  configuration and is not counted (while a reconfiguration is announced, it is collected to tell
+  what the reconfiguration removes, 5.4). For the FIG 0 extensions where C/N and OE are reserved (Rfu)
   except FIG 0/19 and 0/26, a FIG with either flag set is not counted either (it would signal an
   unknown feature). FIG 0/6, 0/21 and 0/24 use C/N for the database (5.2) and OE for other
   ensembles.
@@ -255,6 +257,51 @@ of each key is measured.
 - **Change** of the ASw flags during an announcement is forbidden (TS 103 176 clause 7.2.5): it is
   reported as a finding (the note of the event) and judged as a new start.
 - The C/N and OE flags are reserved for these FIGs and not taken into account.
+
+### 5.4 Multiplex reconfiguration
+
+EN 300 401 clause 6.5: a reconfiguration is announced by FIG 0/0 with its change flags set ("11";
+"01" and "10", legacy, are taken the same way) and the occurrence change, the lower part of the
+CIF count of the first CIF of the next configuration - the earliest CIF ahead with that lower
+part, so at most 249 CIFs ahead. While it is announced, the MCI of the next configuration (FIG
+0/1, 0/2, 0/3, 0/8, 0/13, 0/14 with C/N = 1) is collected.
+
+At that first CIF, the entities of the current configuration missing from the next one are
+**removed by the reconfiguration**: left out of the verdicts right away (as no longer signalled,
+7.3), without being overdue first. With them, the SI and labels of the services, sub-channels and
+components removed (FIG 0/5, 0/17, 0/18, 0/25, FIG 1 and FIG 2 labels). Not FIG 0/20, which
+signals the removal itself (temporary signalling, 5.1), nor the databases (their changes are
+signalled by CEI, 5.2). The removals are only told:
+
+- if the next configuration was seen for at least 2 s (its MCI is sent at least every 192 ms
+  during a reconfiguration, FIG 0/8 and 0/13 every second) with no missing data (3.3);
+- for the FIGs, and their P/D variant (16-bit or 32-bit SIds, in separate FIGs), seen at all with
+  C/N = 1: a FIG not sent for the next configuration tells nothing about it.
+
+Otherwise the entities that disappear follow the usual rule (7.3). An entity removed and seen
+again is judged again from its next interval; for an MCI entity seen again within 1 s of the
+switch, the next configuration wasn't applied as announced (see below).
+
+Each reconfiguration is an event (check "Multiplex reconfiguration", FIG 0/0, in the Events tab):
+the CIF count of the switch, the services, sub-channels and components added and removed (from
+the MCI of the next configuration), and in its note:
+
+- how long in advance it was announced. It should be from 6 s (250 CIFs), which the occurrence
+  change, a modulo 250 count, can't quite express: at most 249 CIFs. Only less than 5 s is
+  pointed out, as less than the recommended 6 s - not a fault ("should");
+- "already announced when the observation started" (the lead time then unknown);
+- "the announced CIF changed", if the occurrence change did during the announcement;
+- whether the next configuration was seen long enough to tell the removals.
+
+Its verdict is OK, or Not compliant if:
+
+- it comes less than 6 s (250 CIFs) after the previous one: "a multiplex configuration shall
+  remain stable for at least six seconds";
+- an MCI entity of the old configuration only is still signalled (C/N = 0) within 1 s of the
+  switch: the next configuration wasn't applied at the announced CIF.
+
+It is judged 1 s after the switch. An announcement withdrawn before its CIF (change flags back to
+"00") is an event too, not judged.
 
 
 ## 6. Bursts
@@ -338,9 +385,9 @@ An entity's interval is the number of transmission frames between two occurrence
   that stops being sent is caught without waiting for its next occurrence.
 - **Wait for the first occurrence** (checks of 10 s and 2 min): the time from the start of the
   analysis to an entity's first occurrence counts as an interval, since the entity was missing at
-  least that long, **but only if it is within the degraded limit**. An entity first seen later is
-  considered new (e.g. a linkage set added by a reconfiguration) and judged from its next interval
-  on.
+  least that long, **but only if it is within the degraded limit** and **no reconfiguration came
+  first** (5.4: it may have added the entity). An entity first seen later is considered new (e.g. a
+  linkage set added by a reconfiguration) and judged from its next interval on.
 - **Reconfiguration:** EN 300 401 clause 6.1 lets the complete current configuration be
   signalled only once over two 96 ms periods while the next configuration is being signalled. While
   MCI with C/N = 1 is seen (FIG 0/1, 0/2, 0/3, 0/4, 0/7, 0/8, 0/13 or 0/14 with C/N = 1, since the
@@ -368,8 +415,8 @@ altogether.
   an event "Signalled again after X" is listed in the Events tab.
 
 Between 3 nominal intervals and that limit it is overdue, hence Not compliant, like any entity - as
-long as it is: once no longer signalled, the verdicts no longer take it into account (for an MCI
-entity removed by a reconfiguration: Not compliant for 10 s, then left out). The time since the
+long as it is: once no longer signalled, the verdicts no longer take it into account. An entity
+removed by an announced reconfiguration is left out right away instead (5.4). The time since the
 last occurrence is measured as in 3.3: an absence that might be due to missing data doesn't make an
 entity no longer signalled.
 
@@ -402,7 +449,7 @@ as much room as the main window); afterwards it keeps the size and position it i
   - for a periodic check, its entities: repetitions, minimum/average/maximum interval, time since
     the last occurrence, number of intervals not measurable (3.3; the current one included),
     verdicts since start and over the last 60 s, state ("no start of database", "no longer
-    signalled, last seen hh:mm:ss");
+    signalled, last seen hh:mm:ss", "removed by the reconfiguration, last seen hh:mm:ss");
   - for a burst check, its events;
   - the distribution (histogram) of the intervals, for the check or the selected entity/event, in
     classes relative to the nominal interval: ≤ 1×, ≤ 1.5×, ≤ 2×, ≤ 3× (the minimum allowed), ≤ 5×,
@@ -412,8 +459,9 @@ as much room as the main window); afterwards it keeps the size and position it i
 - **FIGs:** every FIG seen, whatever its content: count, rate, bytes, longest interval, verdicts of
   its checks (since start, last 60 s); FIG 1/n and 2/n rows show the verdicts of their own entities
   only (e.g. FIG 1/1 those of the service labels).
-- **Events:** every burst, most recent first, and every entity signalled again (7.3): time, FIG,
-  entity, event, requirement, repetitions, span, longest interval, verdict, note.
+- **Events:** every burst, most recent first, every entity signalled again (7.3) and every
+  reconfiguration (5.4): time, FIG, entity, event, requirement, repetitions, span, longest interval
+  (these three left empty for a reconfiguration), verdict, note.
 
 The columns widen to fit their content. Intervals are shown in ms up to 10 s (e.g. 1056 ms, a limit
 in whole transmission frames, rather than a rounded "1.1 s"), in seconds up to 1 minute, then in
@@ -448,8 +496,9 @@ every transmission frame, whatever its position among the 12 FIBs.
 
 - FIG 0/4 (conditional access, MCI) and FIG types 3 to 7 are listed in the FIGs tab, without a
   requirement.
-- The next configuration (MCI with C/N = 1) is not checked, apart from its effect on the current
-  configuration during a reconfiguration (7.2).
+- The repetition of the next configuration (MCI with C/N = 1) is not checked: it is only used to
+  tell what a reconfiguration removes (5.4), and for its effect on the current configuration
+  during a reconfiguration (7.2).
 - The completeness of database continuations (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).

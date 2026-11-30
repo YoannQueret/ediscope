@@ -383,9 +383,10 @@ void EDIScopeQtFIGWindow::FillEvents(QTableWidget *table, const std::vector<FIG_
 		SetCell(table, row, column++, QString::fromStdString(e.event));
 		if(full)
 			SetCell(table, row, column++, QString::fromStdString(e.requirement));
-		SetCell(table, row, column++, QString::number(e.repetitions), true);
-		SetCell(table, row, column++, Interval(e.span_ms), true);
-		SetCell(table, row, column++, e.max_gap_ms > 0 ? Interval(e.max_gap_ms) : QString(), true);
+		// (not a burst, e.g. a reconfiguration: no repetitions nor intervals)
+		SetCell(table, row, column++, e.fixed ? QString() : QString::number(e.repetitions), true);
+		SetCell(table, row, column++, e.fixed ? QString() : Interval(e.span_ms), true);
+		SetCell(table, row, column++, !e.fixed && e.max_gap_ms > 0 ? Interval(e.max_gap_ms) : QString(), true);
 		SetVerdictCell(table, row, column++, e.complete || e.verdict == FIGVerdict::FAIL ? e.verdict : FIGVerdict::OBSERVING);
 		SetCell(table, row, column++, QString::fromStdString(e.note.empty() ? (e.complete ? "" : "burst in progress") : e.note));
 	}

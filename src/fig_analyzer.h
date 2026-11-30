@@ -25,6 +25,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <set>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -145,6 +146,7 @@ struct FIG_ANALYSIS_EVENT {
 	double span_ms;				// first to last repetition
 	double max_gap_ms;			// longest interval, the silence up to the end of the window included
 	bool complete;				// its window is over (else still collecting)
+	bool fixed;					// not a burst (e.g. a reconfiguration): no repetitions nor intervals
 	FIGVerdict verdict;
 	std::string note;
 	double nominal_ms;			// nominal interval during the burst
@@ -185,6 +187,7 @@ private:
 		time_t last_seen = 0;		// wall clock
 		std::deque<std::pair<double, double>> recent;	// (end, interval for the verdict) of the intervals ended in the last 60 s
 		double last_closed_ms = -1;	// interval for the verdict of the last ended interval
+		bool removed = false;		// removed by a multiplex reconfiguration (see Reconfigure)
 	};
 
 	struct Check {
@@ -223,6 +226,19 @@ private:
 		std::string note;
 		int after_window = 0;		// CEI: repetitions after the window (not judged)
 		double after_window_last_ms = 0;
+		bool fixed = false;			// not a burst: its verdict is fixed_verdict (e.g. a reconfiguration)
+		FIGVerdict fixed_verdict = FIGVerdict::NONE;
+	};
+
+	// a multiplex reconfiguration being announced (FIG 0/0 change flags, EN 300 401 clause 6.5)
+	struct Reconfiguration {
+		bool announced = false;
+		int occurrence = -1;		// lower part of the CIF count of the first CIF of the next configuration
+		int64_t announce_pos = -1;	// frame position where the announcement was first seen
+		int64_t switch_pos = -1;	// frame position of that first CIF
+		double next_first_ms = -1;	// when MCI of the next configuration was first seen
+		std::map<std::string, std::set<uint64_t>> next_entities;	// check -> entities of the next configuration (MCI with C/N = 1)
+		std::string note;			// findings while announced
 	};
 
 	// announcement switching state of one cluster (FIG 0/19) or OE cluster (FIG 0/26)
@@ -280,11 +296,19 @@ private:
 	std::map<std::pair<std::string, uint64_t>, Event*> open_cei;	// (check, key) -> its open CEI event
 	std::map<std::pair<std::string, uint64_t>, Cluster> clusters;	// (FIG, entity) -> state
 	std::map<uint64_t, int> service_components;	// (P/D, SId) -> number of components (FIG 0/2)
+	Reconfiguration reconf;
+	int64_t last_switch_pos;	// frame position of the last reconfiguration (-1: none)
+	double first_switch_ms;		// time of the first reconfiguration (-1: none)
+	Event *reconf_event;		// the last reconfiguration's event, while its window is open
 
 	void InitChecks();
 	void AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms = 0);
 	void Occurrence(const std::string& check_id, uint64_t key, const std::string& name);
 	void Continuation(const std::string& check_id, uint64_t key, const std::string& name);
+	void MCI(bool cn, const std::string& check_id, uint64_t key, const std::string& name);
+	void ReconfigurationAnnounced(int occurrence, int cif_low);
+	void ReconfigurationWithdrawn();
+	void Reconfigure();
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
 	void Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag);
 	Event& OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms, bool already_running);

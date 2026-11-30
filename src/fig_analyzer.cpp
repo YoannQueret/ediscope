@@ -22,6 +22,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <iterator>
 #include <set>
 
@@ -167,6 +168,8 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/26e",  "FIG 0/26", "End of OE announcement",                      "10 times per second for 2 seconds", B, 100, 2000);
 	AddCheck("1",      "FIG 1/x",  "SI, labels (FIG 1/0, 1/1, 1/4, 1/5, 1/6)",    "once per second", P, 1000);
 	AddCheck("2",      "FIG 2/x",  "SI, extended labels",                         "once per second", P, 1000);
+	// EN 300 401 clause 6.5 - one event per reconfiguration, judged over 1 s after the switch
+	AddCheck("reconf", "FIG 0/0",  "Multiplex reconfiguration",                   "announced about 6 seconds in advance, stable for at least 6 seconds (EN 300 401)", B, 0, 1000);
 }
 
 void FIGAnalyzer::Reset() {
@@ -193,6 +196,10 @@ void FIGAnalyzer::Reset() {
 	malformed_fields = 0;
 	missing.clear();
 	missing_pruned_until_ms = 0;
+	reconf = Reconfiguration();
+	last_switch_pos = -1;
+	first_switch_ms = -1;
+	reconf_event = nullptr;
 	fibs = 0;
 	fib_crc_errors = 0;
 	fig_bytes = 0;
@@ -450,6 +457,10 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	prev_fp = fp;
 	frames++;
 
+	// the first CIF of an announced next configuration: it applies from now on
+	if(reconf.announced && frame_pos >= reconf.switch_pos)
+		Reconfigure();
+
 	size_t fib_count = len / 32;
 	for(size_t i = 0; i < fib_count; i++)
 		ProcessFIB(data + i * 32);
@@ -679,8 +690,10 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		return;
 	}
 
-	// the remaining FIGs: only the current configuration of the tuned ensemble
-	if(cn || oe)
+	// the remaining FIGs: only the tuned ensemble - and for MCI, the next configuration too (C/N = 1),
+	// collected while a reconfiguration is announced (see MCI)
+	bool next_mci = ext == 1 || ext == 2 || ext == 3 || ext == 8 || ext == 13 || ext == 14;
+	if(oe || (cn && !next_mci))
 		return;
 
 	switch(ext) {
@@ -702,6 +715,14 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				index_mismatches++;
 			}
 		}
+		// a reconfiguration announced (change flags, normally "11"; "01" and "10" legacy) with the
+		// occurrence change, or no longer
+		if(data[2] >> 6) {
+			if(fits(0, 5))
+				ReconfigurationAnnounced(data[4], data[3]);
+		} else if(reconf.announced) {
+			ReconfigurationWithdrawn();
+		}
 		break;
 	case 1:
 		for(size_t offset = 0; offset < len;) {
@@ -712,7 +733,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!fits(offset, field_len))
 				break;
 			offset += field_len;
-			Occurrence("0/1", Key(0, subchid), "SubChId " + std::to_string(subchid));
+			MCI(cn, "0/1", Key(0, subchid), "SubChId " + std::to_string(subchid));
 		}
 		break;
 	case 2:
@@ -725,8 +746,9 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!fits(offset, field_len))
 				break;
 			offset += field_len;
-			Occurrence("0/2", Key(pd, sid), sid_name(sid));
-			service_components[Key(pd, sid)] = number_of_comps;
+			MCI(cn, "0/2", Key(pd, sid), sid_name(sid));
+			if(!cn)
+				service_components[Key(pd, sid)] = number_of_comps;
 		}
 		break;
 	case 3:
@@ -738,7 +760,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!fits(offset, field_len))
 				break;
 			offset += field_len;
-			Occurrence("0/3", Key(0, scid), "SCId " + std::to_string(scid));
+			MCI(cn, "0/3", Key(0, scid), "SCId " + std::to_string(scid));
 		}
 		break;
 	case 5:
@@ -777,7 +799,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!fits(offset, field_len))
 				break;
 			offset += field_len;
-			Occurrence(pd ? "0/8d" : "0/8p", Key(0, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
+			MCI(cn, pd ? "0/8d" : "0/8p", Key(0, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
 		}
 		break;
 	case 9:
@@ -806,13 +828,13 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!complete)
 				break;
 			offset += field_len;
-			Occurrence("0/13", Key(pd, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
+			MCI(cn, "0/13", Key(pd, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
 		}
 		break;
 	case 14:
 		for(size_t offset = 0; offset < len; offset++) {
 			int subchid = data[offset] >> 2;
-			Occurrence("0/14", Key(0, subchid), "SubChId " + std::to_string(subchid));
+			MCI(cn, "0/14", Key(0, subchid), "SubChId " + std::to_string(subchid));
 		}
 		break;
 	case 17:
@@ -983,6 +1005,18 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 	Entity& entity = it->second.entities[key];
 	if(entity.gaps.count == 0) {
 		entity.name = name;
+	} else if(entity.removed) {
+		// removed by a reconfiguration, yet signalled: for MCI right after the switch, the next
+		// configuration wasn't applied as announced (SI and labels needn't stop at that very CIF);
+		// later, added again (by another reconfiguration) - either way judged again from its next interval
+		entity.removed = false;
+		bool mci = check_id == "0/1" || check_id == "0/2" || check_id == "0/3" || check_id == "0/8p" || check_id == "0/8d" || check_id == "0/13" || check_id == "0/14";
+		if(mci && reconf_event && !reconf_event->complete) {
+			reconf_event->fixed_verdict = FIGVerdict::FAIL;
+			std::string finding = "still signalled after the switch, though not in the next configuration: " + check.fig + " " + entity.name;
+			if(reconf_event->note.find("still signalled after the switch") == std::string::npos)
+				reconf_event->note += (reconf_event->note.empty() ? "" : "; ") + finding;
+		}
 	} else {
 		// one occurrence per transmission frame
 		if(now_ms == entity.gaps.last_ms)
@@ -1023,6 +1057,165 @@ void FIGAnalyzer::Continuation(const std::string& check_id, uint64_t key, const 
 		entity.name = name;
 		entity.continuation = true;
 	}
+}
+
+// --- multiplex reconfiguration (EN 300 401 clause 6.5) -----------------------------------------------------------------
+// an MCI entity: of the current configuration (C/N = 0), or of the next one (C/N = 1) - collected
+// while a reconfiguration is announced, to tell at the switch which entities it removes
+void FIGAnalyzer::MCI(bool cn, const std::string& check_id, uint64_t key, const std::string& name) {
+	if(!cn) {
+		Occurrence(check_id, key, name);
+		return;
+	}
+	if(!reconf.announced)
+		return;
+	reconf.next_entities[check_id].insert(key);
+	if(reconf.next_first_ms < 0)
+		reconf.next_first_ms = now_ms;
+}
+
+// FIG 0/0 with change flags: the next configuration applies from the first CIF whose lower CIF count
+// part is the occurrence change - at most 249 CIFs ahead (an equal one would be the current CIF)
+void FIGAnalyzer::ReconfigurationAnnounced(int occurrence, int cif_low) {
+	if(occurrence >= 250 || cif_low >= 250 || (reconf.announced && reconf.occurrence == occurrence))
+		return;
+	int64_t ahead = (occurrence - cif_low + 250) % 250;
+	if(ahead == 0)
+		ahead = 250;
+	if(reconf.announced) {
+		reconf.note += std::string(reconf.note.empty() ? "" : "; ") + "the announced CIF changed (from lower part " +
+				std::to_string(reconf.occurrence) + " to " + std::to_string(occurrence) + ")";
+	} else {
+		reconf.announced = true;
+		reconf.announce_pos = frame_pos;
+	}
+	reconf.occurrence = occurrence;
+	reconf.switch_pos = frame_pos + ahead;
+}
+
+// FIG 0/0 without change flags while a reconfiguration was announced (before its CIF): withdrawn
+void FIGAnalyzer::ReconfigurationWithdrawn() {
+	Event& event = OpenEvent("reconf", "Ensemble", "Reconfiguration announced, then withdrawn", 0, 0, false);
+	event.fixed = true;
+	event.judged = false;
+	event.complete = true;
+	event.note = "announced for the CIF with lower count part " + std::to_string(reconf.occurrence) + ", withdrawn " +
+			FormatInterval((reconf.switch_pos - frame_pos) * FRAME_MS) + " before it" + (reconf.note.empty() ? "" : "; " + reconf.note);
+	reconf = Reconfiguration();
+}
+
+// The first CIF of the announced next configuration. The MCI entities of the current configuration
+// missing from the next one (seen with C/N = 1 during the announcement - for the FIGs, and their P/D
+// variants, it was seen with at all) are removed by it - as are the
+// SI and labels of the services, sub-channels and components removed: left out of the verdicts right
+// away, without being overdue first. Only if the next configuration was seen long enough to be
+// complete (2 s - its MCI is sent at least every 192 ms, FIG 0/8 and 0/13 every second), with no
+// missing data; else the usual rule applies (no longer signalled, 7.3).
+void FIGAnalyzer::Reconfigure() {
+	bool complete = reconf.next_first_ms >= 0 && now_ms - reconf.next_first_ms >= 2000 && !MissingBetween(reconf.next_first_ms, now_ms);
+
+	// per MCI check: entities removed / added
+	std::map<std::string, std::pair<std::set<uint64_t>, std::set<uint64_t>>> changes;	// check -> (removed, added)
+	for(const char *id : {"0/1", "0/2", "0/3", "0/8p", "0/8d", "0/13", "0/14"}) {
+		Check& check = checks[id];
+		const std::set<uint64_t>& next = reconf.next_entities[id];
+		std::set<uint64_t> current;
+		for(const std::pair<const uint64_t, Entity>& kv : check.entities)
+			if(kv.second.gaps.count && !kv.second.removed && now_ms - kv.second.gaps.last_ms <= NoLongerSignalledLimit(check.nominal_ms))
+				current.insert(kv.first);
+		std::pair<std::set<uint64_t>, std::set<uint64_t>>& change = changes[id];
+		// a FIG not sent at all for the next configuration tells nothing about it: no removals - per
+		// first key field, the P/D flag for FIG 0/2 and 0/13 (16-bit and 32-bit SIds come in separate FIGs)
+		std::set<uint64_t> next_kinds;
+		for(uint64_t key : next)
+			next_kinds.insert(key >> 48);
+		for(uint64_t key : current)
+			if(next_kinds.count(key >> 48) && !next.count(key))
+				change.first.insert(key);
+		for(uint64_t key : next)
+			if(!current.count(key))
+				change.second.insert(key);
+	}
+
+	if(complete) {
+		std::set<uint64_t> sids16, sids32, subchids, scids, components;	// removed (components: SId << 16 | SCIdS)
+		for(const char *id : {"0/1", "0/2", "0/3", "0/8p", "0/8d", "0/13", "0/14"}) {
+			for(uint64_t key : changes[id].first) {
+				checks[id].entities[key].removed = true;
+				uint64_t a = key >> 48, b = (key >> 16) & 0xFFFFFFFF, c = key & 0xFFFF;
+				std::string sid = id;
+				if(sid == "0/2")
+					(a ? sids32 : sids16).insert(b);
+				else if(sid == "0/1")
+					subchids.insert(b);
+				else if(sid == "0/3")
+					scids.insert(b);
+				else if(sid == "0/8p" || sid == "0/8d")
+					components.insert(b << 16 | c);
+			}
+		}
+		// their SI and labels (keys: see ProcessFIG0, LabelIdentifier)
+		auto remove_if = [this](const char *id, std::function<bool(uint64_t a, uint64_t b, uint64_t c)> removed) {
+			for(std::pair<const uint64_t, Entity>& kv : checks[id].entities)
+				if(removed(kv.first >> 48, (kv.first >> 16) & 0xFFFFFFFF, kv.first & 0xFFFF))
+					kv.second.removed = true;
+		};
+		for(const char *id : {"0/17", "0/18", "0/25"})
+			remove_if(id, [&](uint64_t, uint64_t b, uint64_t) {return sids16.count(b) > 0;});
+		remove_if("0/5", [&](uint64_t a, uint64_t b, uint64_t) {return (a == 0 && subchids.count(b)) || (a == 2 && scids.count(b));});
+		for(const char *id : {"1", "2"}) {
+			remove_if(id, [&](uint64_t a, uint64_t b, uint64_t c) {
+				bool pd = c & 0x1000;
+				switch(a) {
+				case 1: return sids16.count(b) > 0;
+				case 5: return sids32.count(b) > 0;
+				case 4:
+				case 6: return (pd ? sids32 : sids16).count(b) > 0 || components.count(b << 16 | ((c >> 8) & 0x0F)) > 0;
+				default: return false;
+				}
+			});
+		}
+	}
+
+	// the event: what changed, and how the reconfiguration was signalled
+	auto count = [&](const std::vector<const char*>& ids, const char *what) {
+		size_t added = 0, removed = 0;
+		for(const char *id : ids) {
+			added += changes[id].second.size();
+			removed += changes[id].first.size();
+		}
+		return std::string(what) + " +" + std::to_string(added) + " -" + std::to_string(removed);
+	};
+	std::string cif = frame_index >= 0 && frame_modulus == 5000 ? std::to_string(frame_index) : "lower part " + std::to_string(reconf.occurrence);
+	Event& event = OpenEvent("reconf", "Ensemble", "Reconfiguration at CIF count " + cif + ": " + count({"0/2"}, "services") + ", " +
+			count({"0/1"}, "sub-channels") + ", " + count({"0/8p", "0/8d"}, "components"), 1000, 0, false);
+	event.fixed = true;
+	event.fixed_verdict = FIGVerdict::OK;
+	std::vector<std::string> notes;
+	if(reconf.announce_pos < FRAMES_PER_TF) {
+		notes.push_back("already announced when the observation started");
+	} else {
+		double lead_ms = (reconf.switch_pos - reconf.announce_pos) * FRAME_MS;
+		notes.push_back("announced " + FormatInterval(lead_ms) + " in advance" +
+				(lead_ms < 5000 ? " - less than the recommended 6 s (EN 300 401 clause 6.5)" : ""));
+	}
+	if(last_switch_pos >= 0 && frame_pos - last_switch_pos < 250) {
+		event.fixed_verdict = FIGVerdict::FAIL;
+		notes.push_back("only " + FormatInterval((frame_pos - last_switch_pos) * FRAME_MS) +
+				" after the previous one - a configuration shall remain stable for at least 6 s (EN 300 401 clause 6.5)");
+	}
+	if(!complete)
+		notes.push_back("next configuration not seen long enough (or with data missing) to tell what it removes: left to the usual rule");
+	if(!reconf.note.empty())
+		notes.push_back(reconf.note);
+	for(const std::string& note : notes)
+		event.note += (event.note.empty() ? "" : "; ") + note;
+	reconf_event = &event;
+
+	last_switch_pos = frame_pos;
+	if(first_switch_ms < 0)
+		first_switch_ms = now_ms;
+	reconf = Reconfiguration();
 }
 
 FIGAnalyzer::Event& FIGAnalyzer::OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms, bool already_running) {
@@ -1070,6 +1263,8 @@ void FIGAnalyzer::TrimEvents(const std::string& check_id) {
 
 // no longer points to an event about to be removed
 void FIGAnalyzer::ForgetEvent(const Event *event) {
+	if(reconf_event == event)
+		reconf_event = nullptr;
 	for(std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
 		if(it->second == event)
 			it = open_cei.erase(it);
@@ -1259,6 +1454,8 @@ FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, 
 // window (or to now, while it is open) - a burst that stops early doesn't score better than one
 // that slows down
 double FIGAnalyzer::EventMaxGap(const Event& event) const {
+	if(event.fixed)
+		return 0;
 	// the end of the window: its last transmission frame (e.g. 52 transmission frames, 4992 ms, after
 	// the first repetition for 5 s)
 	double window_end_ms = event.t0_ms + std::floor(event.window_ms / TF_MS + 1e-9) * TF_MS;
@@ -1269,6 +1466,8 @@ double FIGAnalyzer::EventMaxGap(const Event& event) const {
 FIGVerdict FIGAnalyzer::EventVerdict(const Event& event) const {
 	if(!event.judged)
 		return FIGVerdict::NONE;
+	if(event.fixed)
+		return event.complete || event.fixed_verdict == FIGVerdict::FAIL ? event.fixed_verdict : FIGVerdict::OBSERVING;
 
 	double max_gap = EventMaxGap(event);
 	FIGVerdict gap_verdict;
@@ -1385,7 +1584,12 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					// out of the verdicts, its pending interval discarded
 					double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
 					bool current_counts = measurable && !temporary;
-					if(!measurable) {
+					if(entity.removed) {
+						// removed by a reconfiguration: as no longer signalled, right away
+						e.no_longer_signalled = true;
+						e.state = "removed by the reconfiguration";
+						current_counts = false;
+					} else if(!measurable) {
 						e.unmeasurable++;
 					} else if(current_ms > NoLongerSignalledLimit(check.nominal_ms)) {
 						e.no_longer_signalled = true;
@@ -1399,9 +1603,10 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					// since start: every interval ended, the current one, and for the slowly repeated
 					// databases (10 s, 2 min) the wait from the start of the observation until the first
 					// occurrence - at least that long - if within the degraded limit (an entity first seen
-					// later is taken as new, e.g. added by a reconfiguration)
+					// later is taken as new, e.g. added by a reconfiguration), and if no reconfiguration came
+					// first (it may have added it)
 					double verdict_gap_ms = std::max(entity.verdict_gap_ms, current_verdict_ms);
-					if(slow) {
+					if(slow && (first_switch_ms < 0 || entity.gaps.first_ms <= first_switch_ms)) {
 						double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
 						if(!measurable) {
 							e.unmeasurable++;
@@ -1519,6 +1724,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		e.span_ms = it->gaps.count ? it->gaps.last_ms - it->gaps.first_ms : 0;
 		e.max_gap_ms = it->judged ? EventMaxGap(*it) : it->gaps.max_gap_ms;
 		e.complete = it->complete;
+		e.fixed = it->fixed;
 		e.verdict = EventVerdict(*it);
 		e.note = it->note;
 		if(it->after_window)
