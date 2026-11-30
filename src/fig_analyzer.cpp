@@ -199,6 +199,7 @@ void FIGAnalyzer::Reset() {
 	reconf = Reconfiguration();
 	last_switch_pos = -1;
 	first_switch_ms = -1;
+	last_switch_ms = -1;
 	reconf_event = nullptr;
 	fibs = 0;
 	fib_crc_errors = 0;
@@ -1056,6 +1057,8 @@ void FIGAnalyzer::Continuation(const std::string& check_id, uint64_t key, const 
 	if(entity.gaps.count == 0 && !entity.continuation) {
 		entity.name = name;
 		entity.continuation = true;
+		// a key first seen after a reconfiguration may have come with it: awaited from then on
+		entity.wait_from_ms = std::max(last_switch_ms, 0.0);
 	}
 }
 
@@ -1215,6 +1218,7 @@ void FIGAnalyzer::Reconfigure() {
 	last_switch_pos = frame_pos;
 	if(first_switch_ms < 0)
 		first_switch_ms = now_ms;
+	last_switch_ms = now_ms;
 	reconf = Reconfiguration();
 }
 
@@ -1570,10 +1574,11 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 
 				if(entity.gaps.count == 0) {
 					// a database key seen only in continuations: no start of database since the start of
-					// the observation - judged as the wait for a first occurrence
+					// the observation (or the reconfiguration before it was first seen) - judged as the wait
+					// for a first occurrence
 					e.since_last_ms = 0;
 					e.state = "no start of database";
-					double wait_ms = MeasureGap(0, now_ms, limit_ms, measurable);
+					double wait_ms = MeasureGap(entity.wait_from_ms, now_ms, limit_ms, measurable);
 					e.max_gap_ms = measurable ? wait_ms : 0;
 					if(!measurable)
 						e.unmeasurable++;

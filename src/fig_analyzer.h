@@ -184,6 +184,7 @@ private:
 		double verdict_gap_ms = 0;	// largest interval for the verdict (reconfiguration allowance applied)
 		FIGHistogram histogram;
 		bool continuation = false;	// database key seen in a continuation (C/N = 1)
+		double wait_from_ms = 0;	// its start of database awaited from then (the last reconfiguration before it, or the start)
 		time_t last_seen = 0;		// wall clock
 		std::deque<std::pair<double, double>> recent;	// (end, interval for the verdict) of the intervals ended in the last 60 s
 		double last_closed_ms = -1;	// interval for the verdict of the last ended interval
@@ -299,6 +300,7 @@ private:
 	Reconfiguration reconf;
 	int64_t last_switch_pos;	// frame position of the last reconfiguration (-1: none)
 	double first_switch_ms;		// time of the first reconfiguration (-1: none)
+	double last_switch_ms;		// time of the last reconfiguration (-1: none)
 	Event *reconf_event;		// the last reconfiguration's event, while its window is open
 
 	void InitChecks();

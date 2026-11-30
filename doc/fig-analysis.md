@@ -235,9 +235,10 @@ clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N 
 - **Continuations** (C/N = 1) are not cycle occurrences. A key seen only in continuations, never
   with a start of database, is reported as a finding (state "no start of database"): receivers
   following the standard ignore it. As the analysis may start in the middle of a cycle, it is
-  judged like the wait for a first occurrence, from the start of the analysis: Observing up to
-  2 minutes, then Degraded, Not compliant after 6 minutes. Once its start of database comes, it is
-  an ordinary key.
+  judged like the wait for a first occurrence, from the start of the analysis - or, for a key first
+  seen after a reconfiguration (5.4), which may have come with it, from that reconfiguration:
+  Observing up to 2 minutes, then Degraded, Not compliant after 6 minutes. Once its start of
+  database comes, it is an ordinary key.
 - **Activation state** (FIG 0/6): any long form, or a short form with C/N = 1 (control function).
 - **CEI** (change event indication): FIG 0/6 short form, FIG 0/21 FI list without frequencies,
   FIG 0/24 with 0 EIds, each **with C/N = 0**. With C/N = 1 it is a control function, not a CEI,
