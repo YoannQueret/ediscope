@@ -221,6 +221,18 @@ fractional-second part of the timestamp at FCT 0), letting you verify a
 mux's `tist_at_fct0` configuration directly from the stream.
 
 
+### Clock accuracy on Windows
+
+The margin compares the frame timestamps with the PC's own clock, so it
+is only as accurate as that clock. With its default settings, the
+Windows Time service is not meant for sub-second accuracy: the clock
+can be off by several hundred milliseconds, and the margin with it,
+even when Windows reports it as synchronised. Run
+`doc/w32time-high-accuracy.bat` as administrator (right-click, "Run as
+administrator") to switch it to Microsoft's high accuracy settings (the
+current ones are saved first), then reboot the PC once.
+
+
 ### Services table and CU bar
 
 The services table lists every service currently in the ensemble
