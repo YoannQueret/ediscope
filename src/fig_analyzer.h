@@ -153,6 +153,19 @@ struct FIG_ANALYSIS_EVENT {
 	FIGHistogram histogram;
 };
 
+// a series of anomalies of the input (time base, FIB CRC errors, malformed fields) - see
+// doc/fig-analysis.md section 4
+struct FIG_ANALYSIS_ANOMALY {
+	uint64_t id;				// unique, never reused (even after a reset)
+	time_t time;				// wall clock, the first one of the series
+	time_t last_time;			// wall clock, the last one
+	double t_ms;				// observation time, the first one and the last one
+	double last_ms;
+	std::string kind;			// e.g. "Frames lost", "FIB CRC errors"
+	uint64_t count;				// frames lost or dropped, FIBs, fields, FIG 0/0, reconnections, jumps
+	std::string detail;
+};
+
 struct FIG_ANALYSIS_SNAPSHOT {
 	double observed_ms = 0;		// from the frame index, lost frames included
 	uint64_t frames = 0;		// analysed
@@ -161,7 +174,7 @@ struct FIG_ANALYSIS_SNAPSHOT {
 	uint64_t out_of_order = 0;	// dropped
 	uint64_t discontinuities = 0;	// lost frames, reconnections, jumps of the frame index
 	uint64_t index_mismatches = 0;	// FIG 0/0 CIF count not matching the frame index
-	uint64_t malformed_fields = 0;	// fields cut short by the end of their FIG (not counted)
+	uint64_t malformed_fields = 0;	// fields cut short by the end of their FIG (not counted), FIGs running past their FIB
 	uint64_t fibs = 0;
 	uint64_t fib_crc_errors = 0;
 	double fic_load = 0;		// share of the FIB bytes carrying FIGs (vs. padding)
@@ -170,6 +183,7 @@ struct FIG_ANALYSIS_SNAPSHOT {
 	std::vector<FIG_ANALYSIS_FIG> figs;
 	std::vector<FIG_ANALYSIS_CHECK> checks;
 	std::vector<FIG_ANALYSIS_EVENT> events;	// most recent first
+	std::vector<FIG_ANALYSIS_ANOMALY> anomalies;	// most recent first
 };
 
 
@@ -253,6 +267,28 @@ private:
 		Event *end_event = nullptr;
 	};
 
+	// a series of anomalies of the input: of the same kind (and key) as long as they come within 10 s
+	// of each other - CIF count mismatches: as long as the FIG 0/0 that follow mismatch by the same
+	// offset (doc/fig-analysis.md section 4)
+	enum class AnomalyKind {CIF_COUNT, FRAMES_LOST, DUPLICATES, OUT_OF_ORDER, RECONNECTION, INDEX_JUMP, FIB_CRC, MALFORMED};
+	struct Anomaly {
+		uint64_t id;
+		AnomalyKind kind;
+		std::string key;		// the series within its kind: the offset (CIF count), the FIG (malformed field)
+		time_t time;			// wall clock, the first one and the last one
+		time_t last_time;
+		double t_ms;			// observation time, the first one and the last one
+		double last_ms;
+		uint64_t count = 0;		// frames lost or dropped, FIBs, fields, FIG 0/0, reconnections, jumps
+		uint64_t groups = 0;	// frames lost: gaps; FIB CRC errors: frames
+		uint64_t largest = 0;	// frames lost: the longest gap
+		int64_t last_pos = -1;	// FIB CRC errors: frame position of the last one
+		std::string first;		// the first one (frame, FIB, values)
+		std::string last;		// the last one
+		std::string what;		// malformed field: what is wrong...
+		std::string bytes;		// ...and the FIG's bytes, from its header
+	};
+
 	std::mutex mutex;
 
 	// missing data (lost frames, FIBs with a CRC error): the transmission frames concerned, from the
@@ -286,6 +322,14 @@ private:
 	uint64_t discontinuities;
 	uint64_t index_mismatches;
 	uint64_t malformed_fields;
+	std::list<Anomaly> anomalies;	// oldest first
+	uint64_t anomaly_ids = 0;		// the last id given (not reset)
+	bool mismatch_open;				// the last FIG 0/0 mismatched the frame index...
+	std::string mismatch_offset;	// ...by that offset
+	size_t fib_in_frame;			// the FIB being analysed: its number in its frame (from 0)
+	const uint8_t *fig_raw;			// the FIG being analysed, from its header, and its name
+	size_t fig_raw_len;
+	std::string fig_name;
 	std::deque<MissingRange> missing;
 	double missing_pruned_until_ms;	// missing data before this time is no longer known
 	uint64_t fibs;
@@ -319,6 +363,16 @@ private:
 	void TrimEvents(const std::string& check_id);
 	void ForgetEvent(const Event *event);
 	void CloseExpiredEvents();
+
+	Anomaly* LastAnomaly(AnomalyKind kind, const std::string& key);
+	Anomaly& NewAnomaly(AnomalyKind kind, const std::string& key);
+	Anomaly& AnomalySeries(AnomalyKind kind, const std::string& key);
+	void ExtendAnomaly(Anomaly& anomaly);
+	std::string FIBText() const;
+	void Malformed(const std::string& what);
+	static std::string IndexText(int index, int modulus, int64_t pos);
+	static std::string AnomalyName(AnomalyKind kind);
+	static std::string AnomalyDetail(const Anomaly& anomaly);
 
 	int FrameIndex(int dlfc, int fct, int fp, int& modulus);
 	void AddMissing(int64_t first_tf, int64_t last_tf);

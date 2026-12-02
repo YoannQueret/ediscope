@@ -80,8 +80,9 @@ with a message in the log.
 
 The CIF count carried by FIG 0/0 (EN 300 401 clause 6.4.1, modulus 5000) is the one of the frame
 carrying it, and is used as a cross-check: a FIG 0/0 whose CIF count doesn't match the frame index
-(modulo `M`) is counted as a mismatch, the sign of a multiplexer or converter bug. The mismatches
-counted against FCT and FP are discarded if FP then turns out not to follow the CIF count.
+(modulo `M`) is counted as a mismatch, the sign of a multiplexer or converter bug, and listed with
+its offset (section 4.1). The mismatches counted against FCT and FP (and their series) are discarded
+if FP then turns out not to follow the CIF count.
 
 From one FIC to the next, with `d = (c − c_previous) mod M`:
 
@@ -165,6 +166,34 @@ the warning colour when not zero):
 Services that are no longer signalled (section 7.3) or removed by a reconfiguration (5.4) are not
 counted.
 
+### 4.1 Anomalies
+
+What these counters count is also listed, in **series**, in the Anomalies tab: the anomalies of the
+same kind (and of the same FIG, for malformed fields) less than 10 s apart (observation time) form
+one series; FIG 0/0 CIF count mismatches form one series as long as the FIG 0/0 that follow mismatch
+by the same offset (a correct FIG 0/0, or another offset, starts a new one). Each series is shown
+with the time of its first anomaly (local time and observation time), the time of its last one,
+its count and its detail. The last 100 series of each kind are kept (the counters keep counting).
+
+Frames are named by their frame index (3.1): `DLFC n` (EDI), `index n (FCT f, FP p)` (ETI, the CIF
+count modulo 1000), `FCT n` (ETI, FCT alone), or `frame #n (no frame index)` (frames since the
+start). FIBs are numbered from 0 in their frame.
+
+| Kind | Count | Detail |
+|---|---|---|
+| FIG 0/0 CIF count mismatches | FIG 0/0 | the CIF count against the frame index, and the offset (CIF count − frame index, from −`M`/2 + 1 to `M`/2); for a series, the first and last |
+| Frames lost | frames | the frame index before and after the gap (and the wraps added from the time elapsed, 3.1); for several gaps, their number, the longest, the first and last |
+| Duplicates dropped | frames | the frame dropped; for a series, the first and last |
+| Out of order frames dropped | frames | the frame dropped, after the last frame analysed; for a series, the first and last |
+| Reconnections | reconnections | signalled by the source: the frame that follows |
+| Frame index jumps | jumps | the frame index before and after, and the frames lost according to the time elapsed (counted in the frames lost and discontinuities, not in a Frames lost series) |
+| FIB CRC errors | FIBs | the FIB; for a series, the number of frames, the first and last |
+| Malformed fields | fields | the FIG, what is wrong (bytes counted from the FIG header, byte 0), the FIB, and the bytes of the FIG from its header - of the first one of the series |
+
+A reconnection with frames lost shows in both kinds, so does a frame index jump in the duplicates or
+out of order frames dropped before it; the discontinuities counter counts each discontinuous frame
+once.
+
 
 ## 5. Checks and entities
 
@@ -215,7 +244,8 @@ Notes:
   entities is not judged, only the intervals between their occurrences.
 - **Truncated fields:** a field cut short by the end of its FIG is not counted (it cannot be
   decoded reliably), and is counted as a malformed field (section 4); the rest of the FIG is
-  skipped. Every field is checked in full, its optional parts included (e.g. FIG 0/13 user
+  skipped. A FIG whose length runs past the end of its FIB data field is a malformed field too;
+  the rest of the FIB is skipped. Every field is checked in full, its optional parts included (e.g. FIG 0/13 user
   applications, FIG 0/20 transfer SId/EId, FIG 1 label and character flags).
 - **EN 300 401 V1:** a few bits reserved in V2 had a meaning in V1: the 5-bit number of clusters
   of FIG 0/18 (3 bits after 5 Rfa bits in V2), the Region flag of FIG 0/19, the L and CC flags of
@@ -466,6 +496,9 @@ as much room as the main window); afterwards it keeps the size and position it i
   reconfiguration); the verdict. Its note, if any, on a line of its own underneath, over the whole
   width. One background per event, alternating from one event to the next. A burst requirement's
   own events (Repetition tab) are shown the same way, without the requirement.
+- **Anomalies:** the series of anomalies of section 4.1, most recent first, one per row: time,
+  observation time, kind, count, time of the last one (when later than the first), detail (in full
+  as a tooltip).
 
 The columns widen to fit their content. Intervals are shown in ms up to 10 s (e.g. 1056 ms, a limit
 in whole transmission frames, rather than a rounded "1.1 s"), in seconds up to 1 minute, then in

@@ -306,6 +306,19 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	events_view = CreateEventsTable(tabs);
 	tabs->addTab(events_view, "Events");
 
+	// --- "Anomalies" tab ---
+	anomalies_view = CreateTable({"Time", "Observed", "Anomaly", "Count", "Until", "Detail"}, tabs);
+	anomalies_view->setSelectionMode(QAbstractItemView::SingleSelection);
+	anomalies_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+	anomalies_view->horizontalHeaderItem(1)->setToolTip("Observation time of the first one, from the frame index (for a file: its position in the file)");
+	anomalies_view->horizontalHeaderItem(2)->setToolTip("Each row is a series: anomalies of the same kind (and FIG, for malformed fields) less than 10 s apart;\n"
+			"FIG 0/0 CIF count mismatches: consecutive FIG 0/0 mismatching by the same offset.\n"
+			"The last 100 series of each kind are kept, most recent first.");
+	anomalies_view->horizontalHeaderItem(4)->setToolTip("Time of the last one of the series");
+	anomalies_view->horizontalHeaderItem(5)->setToolTip("Frames by their frame index: EDI DLFC; ETI CIF count modulo 1000 from FCT and FP, or FCT alone.\n"
+			"FIBs numbered from 0 in their frame; the bytes of a FIG counted from its header (byte 0).");
+	tabs->addTab(anomalies_view, "Anomalies");
+
 	refresh_timer.setInterval(1000);
 	connect(&refresh_timer, &QTimer::timeout, this, &EDIScopeQtFIGWindow::Refresh);
 }
@@ -553,6 +566,35 @@ void EDIScopeQtFIGWindow::Refresh() {
 	FitEventColumns(events_view);
 	SelectEvent(events_view, selected_event);
 	events_view->blockSignals(false);
+
+	RefreshAnomalies();
+}
+
+// the anomalies of the input, a series per row, most recent first - the selected one kept selected
+void EDIScopeQtFIGWindow::RefreshAnomalies() {
+	QList<QTableWidgetItem*> selected = anomalies_view->selectedItems();
+	QVariant selected_id = selected.isEmpty() ? QVariant() : anomalies_view->item(selected.first()->row(), 0)->data(Qt::UserRole);
+
+	anomalies_view->blockSignals(true);
+	anomalies_view->clearSelection();
+	anomalies_view->setRowCount((int) snapshot.anomalies.size());
+	for(size_t i = 0; i < snapshot.anomalies.size(); i++) {
+		const FIG_ANALYSIS_ANOMALY& a = snapshot.anomalies[i];
+		int row = (int) i;
+		SetCell(anomalies_view, row, 0, QDateTime::fromSecsSinceEpoch(a.time).toString("HH:mm:ss"), true);
+		anomalies_view->item(row, 0)->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(a.id));
+		SetCell(anomalies_view, row, 1, QString::fromStdString(StringTools::MsToTimecode((long int) a.t_ms)), true);
+		SetCell(anomalies_view, row, 2, QString::fromStdString(a.kind));
+		SetCell(anomalies_view, row, 3, QString::number(a.count), true);
+		SetCell(anomalies_view, row, 4, a.last_ms > a.t_ms ? QDateTime::fromSecsSinceEpoch(a.last_time).toString("HH:mm:ss") : QString(), true);
+		// (in full as a tooltip: e.g. a malformed FIG's bytes may not fit)
+		SetCell(anomalies_view, row, 5, QString::fromStdString(a.detail), true);
+		anomalies_view->item(row, 5)->setToolTip(QString::fromStdString(a.detail));
+		if(selected_id.isValid() && selected_id.toULongLong() == a.id)
+			anomalies_view->selectRow(row);
+	}
+	anomalies_view->blockSignals(false);
+	FitColumns(anomalies_view);
 }
 
 void EDIScopeQtFIGWindow::RefreshDetail() {

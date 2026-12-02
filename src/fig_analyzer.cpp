@@ -37,6 +37,9 @@ static const int FRAMES_PER_TF = 4;
 static const double TF_MS = FRAMES_PER_TF * FRAME_MS;
 // the events kept per check
 static const size_t MAX_EVENTS_PER_CHECK = 100;
+// the series of anomalies kept per kind, and how long one continues without a new anomaly
+static const size_t MAX_ANOMALIES_PER_KIND = 100;
+static const double ANOMALY_SERIES_MS = 10000;
 // the window of the "last 60 s" verdicts
 static const double LAST_MS = 60000;
 // the shortest absence that makes an entity "no longer signalled" (see NoLongerSignalledLimit)
@@ -57,6 +60,18 @@ static std::string Hex(uint32_t value, int nibbles) {
 	char buf[16];
 	snprintf(buf, sizeof(buf), "%0*X", nibbles, value);
 	return buf;
+}
+
+// e.g. "FIG 0/1": the FIG type and, from the first byte of its data field (if any), its extension
+static std::string FIGName(int type, const uint8_t *data, size_t len) {
+	int ext = -1;
+	if(len >= 1) {
+		if(type == 0)
+			ext = data[0] & 0x1F;
+		else if(type == 1 || type == 2)
+			ext = data[0] & 0x07;
+	}
+	return "FIG " + std::to_string(type) + (ext >= 0 ? "/" + std::to_string(ext) : "");
 }
 
 
@@ -194,6 +209,13 @@ void FIGAnalyzer::Reset() {
 	discontinuities = 0;
 	index_mismatches = 0;
 	malformed_fields = 0;
+	anomalies.clear();
+	mismatch_open = false;
+	mismatch_offset.clear();
+	fib_in_frame = 0;
+	fig_raw = nullptr;
+	fig_raw_len = 0;
+	fig_name.clear();
 	missing.clear();
 	missing_pruned_until_ms = 0;
 	reconf = Reconfiguration();
@@ -279,6 +301,124 @@ std::string FIGAnalyzer::AnnouncementTypeName(uint16_t asw) {
 }
 
 
+// --- anomalies -----------------------------------------------------------------
+// a frame, by the frame index carried with it
+std::string FIGAnalyzer::IndexText(int index, int modulus, int64_t pos) {
+	switch(index >= 0 ? modulus : 0) {
+	case 5000:
+		return "DLFC " + std::to_string(index);
+	case 1000:
+		return "index " + std::to_string(index) + " (FCT " + std::to_string(index % 250) + ", FP " + std::to_string(index % 8) + ")";
+	case 250:
+		return "FCT " + std::to_string(index);
+	default:
+		return "frame #" + std::to_string(pos) + " (no frame index)";
+	}
+}
+
+// the FIB being analysed: its number in its frame, and the frame
+std::string FIGAnalyzer::FIBText() const {
+	return "FIB " + std::to_string(fib_in_frame) + " of " + IndexText(frame_index, frame_modulus, frame_pos);
+}
+
+// the most recent series of that kind and key
+FIGAnalyzer::Anomaly* FIGAnalyzer::LastAnomaly(AnomalyKind kind, const std::string& key) {
+	for(std::list<Anomaly>::reverse_iterator it = anomalies.rbegin(); it != anomalies.rend(); ++it)
+		if(it->kind == kind && it->key == key)
+			return &*it;
+	return nullptr;
+}
+
+// a new series - the oldest of its kind dropped beyond MAX_ANOMALIES_PER_KIND
+FIGAnalyzer::Anomaly& FIGAnalyzer::NewAnomaly(AnomalyKind kind, const std::string& key) {
+	size_t count = 0;
+	for(const Anomaly& a : anomalies)
+		if(a.kind == kind)
+			count++;
+	for(std::list<Anomaly>::iterator it = anomalies.begin(); count >= MAX_ANOMALIES_PER_KIND && it != anomalies.end();) {
+		if(it->kind == kind) {
+			it = anomalies.erase(it);
+			count--;
+		} else {
+			++it;
+		}
+	}
+
+	Anomaly anomaly;
+	anomaly.id = ++anomaly_ids;
+	anomaly.kind = kind;
+	anomaly.key = key;
+	anomaly.time = anomaly.last_time = time(nullptr);
+	anomaly.t_ms = anomaly.last_ms = observed_ms;
+	anomalies.push_back(anomaly);
+	return anomalies.back();
+}
+
+void FIGAnalyzer::ExtendAnomaly(Anomaly& anomaly) {
+	anomaly.last_time = time(nullptr);
+	anomaly.last_ms = observed_ms;
+}
+
+// the series an anomaly belongs to: the most recent one of its kind and key if its last anomaly came
+// less than ANOMALY_SERIES_MS ago (observation time), else a new one
+FIGAnalyzer::Anomaly& FIGAnalyzer::AnomalySeries(AnomalyKind kind, const std::string& key) {
+	Anomaly *last = LastAnomaly(kind, key);
+	if(last && observed_ms - last->last_ms <= ANOMALY_SERIES_MS) {
+		ExtendAnomaly(*last);
+		return *last;
+	}
+	return NewAnomaly(kind, key);
+}
+
+// a malformed field (or a FIG running past its FIB) of the FIG being analysed: counted, and kept with
+// the FIG's bytes (the first one of the series)
+void FIGAnalyzer::Malformed(const std::string& what) {
+	malformed_fields++;
+	Anomaly& anomaly = AnomalySeries(AnomalyKind::MALFORMED, fig_name);
+	if(anomaly.count++ == 0) {
+		anomaly.what = what;
+		anomaly.first = FIBText();
+		for(size_t i = 0; i < fig_raw_len; i++)
+			anomaly.bytes += (i ? " " : "") + Hex(fig_raw[i], 2);
+	}
+}
+
+std::string FIGAnalyzer::AnomalyName(AnomalyKind kind) {
+	switch(kind) {
+	case AnomalyKind::CIF_COUNT:	return "FIG 0/0 CIF count mismatches";
+	case AnomalyKind::FRAMES_LOST:	return "Frames lost";
+	case AnomalyKind::DUPLICATES:	return "Duplicates dropped";
+	case AnomalyKind::OUT_OF_ORDER:	return "Out of order frames dropped";
+	case AnomalyKind::RECONNECTION:	return "Reconnections";
+	case AnomalyKind::INDEX_JUMP:	return "Frame index jumps";
+	case AnomalyKind::FIB_CRC:		return "FIB CRC errors";
+	case AnomalyKind::MALFORMED:	return "Malformed fields";
+	}
+	return "";
+}
+
+std::string FIGAnalyzer::AnomalyDetail(const Anomaly& a) {
+	bool several = a.count > 1;
+	std::string first_last = several ? "first: " + a.first + ", last: " + a.last : a.first;
+	switch(a.kind) {
+	case AnomalyKind::CIF_COUNT:
+		return several ? "offset " + a.key + " - " + first_last : a.first + " (offset " + a.key + ")";
+	case AnomalyKind::FRAMES_LOST:
+		if(a.groups <= 1)
+			return a.first;
+		return std::to_string(a.groups) + " gaps, the longest " + std::to_string(a.largest) + " frames - first: " + a.first + ", last: " + a.last;
+	case AnomalyKind::RECONNECTION:
+		return "signalled by the source - " + (several ? "first: before " + a.first + ", last: before " + a.last : "before " + a.first);
+	case AnomalyKind::FIB_CRC:
+		return several ? "in " + std::to_string(a.groups) + " frame" + (a.groups > 1 ? "s" : "") + " - " + first_last : a.first;
+	case AnomalyKind::MALFORMED:
+		return a.key + ": " + a.what + " - " + a.first + (several ? " (the first one)" : "") + ": " + a.bytes;
+	default:
+		return first_last;
+	}
+}
+
+
 // --- time base -----------------------------------------------------------------
 int FIGAnalyzer::FrameIndex(int dlfc, int fct, int fp, int& modulus) {
 	// EDI: the DLFC, i.e. the CIF count modulo 5000
@@ -301,6 +441,8 @@ int FIGAnalyzer::FrameIndex(int dlfc, int fct, int fp, int& modulus) {
 			fprintf(stderr, "FIGAnalyzer: FP doesn't follow the CIF count - frame index from FCT alone\n");
 			// the FIG 0/0 cross-check so far was against an index now known to be wrong
 			index_mismatches = 0;
+			anomalies.remove_if([](const Anomaly& a) {return a.kind == AnomalyKind::CIF_COUNT;});
+			mismatch_open = false;
 		}
 	}
 	if(fp_valid && fp >= 0) {
@@ -397,6 +539,8 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 
 	// frames since the previous one
 	int64_t advance = 1;
+	int64_t wraps = 0;		// whole wraps of the frame index, after a long outage
+	bool jumped = false;	// the frame index has jumped
 	bool discontinuity = discontinuity_pending;
 	if(frames > 0 && index >= 0 && frame_index >= 0) {
 		// FCT and FP, FCT alone and DLFC are counts of the same CIF with moduli dividing each other
@@ -406,19 +550,27 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 		// itself (normal, a few frames lost) or d - m (a frame older than the previous one) as long
 		// as frames come in at their pace or faster (a file); whole wraps added after a long outage
 		double elapsed_frames = std::chrono::duration<double, std::milli>(clock - frame_clock).count() / FRAME_MS;
-		advance = d + (int64_t) std::floor((elapsed_frames - d) / m + 0.5) * m;
+		wraps = (int64_t) std::floor((elapsed_frames - d) / m + 0.5);
+		advance = d + wraps * m;
 
 		if(advance <= 0) {
 			if(++rejected_in_row < RESYNC_AFTER_REJECTED) {
-				if(advance == 0)
+				bool duplicate = advance == 0;
+				if(duplicate)
 					duplicates++;
 				else
 					out_of_order++;
+				std::string text = IndexText(index, modulus, frame_pos) + (duplicate ? "" : " after " + IndexText(frame_index, frame_modulus, frame_pos));
+				Anomaly& anomaly = AnomalySeries(duplicate ? AnomalyKind::DUPLICATES : AnomalyKind::OUT_OF_ORDER, "");
+				if(anomaly.count++ == 0)
+					anomaly.first = text;
+				anomaly.last = text;
 				return;
 			}
 			// the frame index has jumped: resync on it, the time elapsed being all there is to go by
 			advance = std::max<int64_t>(1, std::llround(elapsed_frames));
 			discontinuity = true;
+			jumped = true;
 		}
 		if(advance > 1) {
 			frames_lost += advance - 1;
@@ -426,6 +578,7 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 		}
 	}
 	rejected_in_row = 0;
+	bool reconnected = discontinuity_pending;
 	discontinuity_pending = false;
 
 	int64_t prev_pos = frame_pos;
@@ -450,6 +603,34 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 			AddMissing(std::max(prev_tf, (prev_pos + 1 + tf_offset) / FRAMES_PER_TF), std::max(prev_tf, (frame_pos - 1 + tf_offset) / FRAMES_PER_TF));
 		else
 			AddMissing(tf, tf);
+
+		// the anomalies, between the previous frame (frame_index: not updated yet) and this one
+		std::string from = IndexText(frame_index, frame_modulus, prev_pos);
+		std::string to = IndexText(index, modulus, frame_pos);
+		if(reconnected) {
+			Anomaly& anomaly = AnomalySeries(AnomalyKind::RECONNECTION, "");
+			if(anomaly.count++ == 0)
+				anomaly.first = to;
+			anomaly.last = to;
+		}
+		if(jumped) {
+			std::string text = from + " → " + to + ", resynced after " + std::to_string(RESYNC_AFTER_REJECTED) + " frames in a row behind " + from +
+					"; from the time elapsed, " + (advance > 1 ? std::to_string(advance - 1) + " frame(s) lost" : "no frame lost");
+			Anomaly& anomaly = AnomalySeries(AnomalyKind::INDEX_JUMP, "");
+			if(anomaly.count++ == 0)
+				anomaly.first = text;
+			anomaly.last = text;
+		} else if(advance > 1) {
+			std::string text = from + " → " + to;
+			if(wraps > 0)
+				text += " over " + std::to_string(wraps) + " wrap(s) of the frame index, from the time elapsed";
+			Anomaly& anomaly = AnomalySeries(AnomalyKind::FRAMES_LOST, "");
+			if(anomaly.groups++ == 0)
+				anomaly.first = text;
+			anomaly.last = text;
+			anomaly.count += advance - 1;
+			anomaly.largest = std::max<uint64_t>(anomaly.largest, advance - 1);
+		}
 	}
 	frame_index = index;
 	frame_modulus = modulus;
@@ -463,8 +644,8 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 		Reconfigure();
 
 	size_t fib_count = len / 32;
-	for(size_t i = 0; i < fib_count; i++)
-		ProcessFIB(data + i * 32);
+	for(fib_in_frame = 0; fib_in_frame < fib_count; fib_in_frame++)
+		ProcessFIB(data + fib_in_frame * 32);
 
 	CloseExpiredEvents();
 }
@@ -477,16 +658,32 @@ void FIGAnalyzer::ProcessFIB(const uint8_t *fib) {
 	if(crc_stored != crc_calced) {
 		fib_crc_errors++;
 		AddMissing(tf, tf);
+		std::string text = FIBText();
+		Anomaly& anomaly = AnomalySeries(AnomalyKind::FIB_CRC, "");
+		if(anomaly.count++ == 0)
+			anomaly.first = text;
+		anomaly.last = text;
+		if(anomaly.last_pos != frame_pos) {
+			anomaly.groups++;
+			anomaly.last_pos = frame_pos;
+		}
 		return;
 	}
 
 	for(size_t offset = 0; offset < 30 && fib[offset] != 0xFF;) {
 		int type = fib[offset] >> 5;
 		size_t len = fib[offset] & 0x1F;
+		fig_raw = fib + offset;
 		offset++;
-		if(offset + len > 30)
-			break;	// malformed
+		if(offset + len > 30) {
+			// a FIG running past the end of the FIB data field: the rest of the FIB is skipped
+			fig_raw_len = 30 - (offset - 1);
+			fig_name = FIGName(type, fib + offset, 30 - offset);
+			Malformed("FIG of " + std::to_string(1 + len) + " bytes at byte " + std::to_string(offset - 1) + " of the FIB, past the end of its data field (30 bytes)");
+			break;
+		}
 
+		fig_raw_len = 1 + len;
 		fig_bytes += 1 + len;
 		ProcessFIG(type, fib + offset, len);
 		offset += len;
@@ -503,7 +700,8 @@ void FIGAnalyzer::ProcessFIG(int type, const uint8_t *data, size_t len) {
 		ext = data[0] & 0x1F;
 	else if(type == 1 || type == 2)
 		ext = data[0] & 0x07;
-	std::string name = "FIG " + std::to_string(type) + (ext >= 0 ? "/" + std::to_string(ext) : "");
+	std::string name = FIGName(type, data, len);
+	fig_name = name;
 	Fig& fig = figs[name];
 	if(fig.gaps.count == 0) {
 		fig.description = FIGDescription(type, ext);
@@ -547,11 +745,13 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	};
 	auto sid_name = [&](uint32_t sid) {return "SId " + Hex(sid, pd ? 8 : 4);};
 	// a field cut short by the end of the FIG can't be decoded reliably: not counted, but counted as
-	// a malformed field (the rest of the FIG is then skipped)
+	// a malformed field (the rest of the FIG is then skipped) - its bytes counted from the FIG header
+	// (byte 0), data[0] being byte 2
 	auto fits = [&](size_t offset, size_t field_len) {
 		if(offset + field_len <= len)
 			return true;
-		malformed_fields++;
+		Malformed("field at bytes " + std::to_string(offset + 2) + " to " + std::to_string(offset + field_len + 1) +
+				", past the end of the FIG (" + std::to_string(len + 2) + " bytes)");
 		return false;
 	};
 
@@ -611,7 +811,8 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			for(size_t offset = group_offset; offset < fi_list_end;) {
 				size_t length_of_freq_list = offset + 3 <= fi_list_end ? data[offset + 2] & 0x07 : 0;
 				if(offset + 3 + length_of_freq_list > fi_list_end) {
-					malformed_fields++;
+					Malformed("frequency list at bytes " + std::to_string(offset + 2) + " to " + std::to_string(offset + length_of_freq_list + 4) +
+							", past the end of its FI list (byte " + std::to_string(fi_list_end + 1) + ")");
 					break;
 				}
 				uint16_t id = data[offset] << 8 | data[offset + 1];
@@ -709,11 +910,31 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		if(frame_index >= 0) {
 			int cif_high = data[2] & 0x1F;
 			int cif_low = data[3];
-			if(cif_high < 20 && cif_low < 250 && (cif_high * 250 + cif_low) % frame_modulus != frame_index) {
+			int cif = cif_high * 250 + cif_low;
+			if(cif_high < 20 && cif_low < 250 && cif % frame_modulus != frame_index) {
 				if(index_mismatches == 0)
 					fprintf(stderr, "FIGAnalyzer: FIG 0/0 CIF count %d doesn't match the frame index %d (modulo %d)\n",
-							cif_high * 250 + cif_low, frame_index, frame_modulus);
+							cif, frame_index, frame_modulus);
 				index_mismatches++;
+
+				// a series as long as the FIG 0/0 that follow mismatch by the same offset (from -M/2 + 1 to M/2)
+				int offset = ((cif - frame_index) % frame_modulus + frame_modulus) % frame_modulus;
+				if(offset > frame_modulus / 2)
+					offset -= frame_modulus;
+				std::string key = (offset > 0 ? "+" : "") + std::to_string(offset);
+				std::string text = "CIF count " + std::to_string(cif) + " vs " + IndexText(frame_index, frame_modulus, frame_pos);
+				Anomaly *anomaly = mismatch_open && mismatch_offset == key ? LastAnomaly(AnomalyKind::CIF_COUNT, key) : nullptr;
+				if(anomaly)
+					ExtendAnomaly(*anomaly);
+				else
+					anomaly = &NewAnomaly(AnomalyKind::CIF_COUNT, key);
+				if(anomaly->count++ == 0)
+					anomaly->first = text;
+				anomaly->last = text;
+				mismatch_open = true;
+				mismatch_offset = key;
+			} else if(cif_high < 20 && cif_low < 250) {
+				mismatch_open = false;
 			}
 		}
 		// a reconfiguration announced (change flags, normally "11"; "01" and "10" legacy) with the
@@ -971,8 +1192,13 @@ void FIGAnalyzer::ProcessFIG1(const uint8_t *data, size_t len) {
 	size_t id_len;
 	uint64_t key;
 	std::string name;
-	if(!LabelIdentifier(ext, data, len, id_len, key, name) || len < id_len + 18) {
-		malformed_fields++;
+	// (the FIG: its header, the byte with the extension, then data - len + 2 bytes)
+	if(!LabelIdentifier(ext, data, len, id_len, key, name)) {
+		Malformed("identifier cut short, FIG of " + std::to_string(len + 2) + " bytes");
+		return;
+	}
+	if(len < id_len + 18) {
+		Malformed("FIG of " + std::to_string(len + 2) + " bytes, " + std::to_string(id_len + 20) + " expected (identifier, label, character flag field)");
 		return;
 	}
 	Occurrence("1", key, name);
@@ -989,7 +1215,7 @@ void FIGAnalyzer::ProcessFIG2(const uint8_t *data, size_t len) {
 	uint64_t key;
 	std::string name;
 	if(!LabelIdentifier(ext, data, len, id_len, key, name)) {
-		malformed_fields++;
+		Malformed("identifier cut short, FIG of " + std::to_string(len + 2) + " bytes");
 		return;
 	}
 	name[0] = (char) tolower(name[0]);
@@ -1517,6 +1743,18 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 	snapshot.discontinuities = discontinuities;
 	snapshot.index_mismatches = index_mismatches;
 	snapshot.malformed_fields = malformed_fields;
+	for(std::list<Anomaly>::const_reverse_iterator it = anomalies.rbegin(); it != anomalies.rend(); ++it) {
+		FIG_ANALYSIS_ANOMALY a;
+		a.id = it->id;
+		a.time = it->time;
+		a.last_time = it->last_time;
+		a.t_ms = it->t_ms;
+		a.last_ms = it->last_ms;
+		a.kind = AnomalyName(it->kind);
+		a.count = it->count;
+		a.detail = AnomalyDetail(*it);
+		snapshot.anomalies.push_back(a);
+	}
 	snapshot.fibs = fibs;
 	snapshot.fib_crc_errors = fib_crc_errors;
 	uint64_t good_fibs = fibs - fib_crc_errors;

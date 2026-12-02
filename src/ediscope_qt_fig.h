@@ -52,7 +52,8 @@ public:
 // --- EDIScopeQtFIGWindow -----------------------------------------------------------------
 // floating window showing the FIG analysis (see FIGAnalyzer): every repetition requirement of
 // ETSI TS 103 176 with its verdict (and, for the selected one, the measurement per entity or per
-// event), an overview of every FIG seen, and the bursts (CEI, announcements). The analysis runs all
+// event), an overview of every FIG seen, the bursts (CEI, announcements) and the anomalies of the
+// input (time base, FIB CRC errors, malformed fields). The analysis runs all
 // the time, the window only shows a snapshot of it, refreshed every second while visible
 class EDIScopeQtFIGWindow : public QWidget {
 	Q_OBJECT
@@ -78,11 +79,13 @@ private:
 	QString selected_entity;		// name of the entity (or key of the event) selected in the detail
 	QTableWidget *figs_view;
 	QTableWidget *events_view;
+	QTableWidget *anomalies_view;
 	QString selected_check;			// fig + usage of the selected check, kept across refreshes
 
 	void Refresh();
 	void RefreshDetail();
 	void RefreshHistogram();
+	void RefreshAnomalies();
 	static QString EventKey(const FIG_ANALYSIS_EVENT& e);
 	static void SetVerdictCell(QTableWidget *table, int row, int column, FIGVerdict verdict);
 	static QTableWidget* CreateEventsTable(QWidget *parent);
