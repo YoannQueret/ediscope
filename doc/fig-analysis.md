@@ -653,9 +653,11 @@ The first time it is opened, the window takes the size of the main window and is
 that the tables, the entities with their two verdicts and their state next to the histogram, have
 as much room as the main window); afterwards it keeps the size and position it is given.
 
-- **Summary:** observation time and counters (section 4), with the FIC capacity note. Next to
-  `Reset`, the ⓘ button lists the standards followed (section 1) with their versions, and the
-  reading of the repetition rates (9.4).
+- **Summary:** observation time and counters (section 4), and underneath the FIC capacity note (what
+  TS 103 176 clause 4 expects of the repetition rates for the number of service components). Next
+  to `Reset`, the ⓘ button lists the standards followed (section 1) with their versions, the
+  reading of the repetition rates (9.4) and the meaning of the verdicts in the Repetition and
+  Conformity tabs (7.1, 9.6).
 - **FIGs** (the first tab, the overview): every FIG seen, whatever its content: count, rate, bytes,
   longest interval, verdicts of its checks, repetition and conformity alike (since start, last 60
   s); FIG 1/n and 2/n rows show the verdicts of their own entities only (e.g. FIG 1/1 those of the
@@ -706,7 +708,7 @@ TS 103 176 clause 4 allows the rates to fall to one third of nominal when the FI
 applied to every requirement, including those EN 300 401 phrases as a floor ("not less frequently
 than once per second" for FIG 0/8 of data components and FIG 0/13; "at least every 2 minutes" for
 the databases). With a strict reading, anything beyond the nominal interval of those would be Not
-compliant instead of Degraded. The lenient reading is kept, and stated in the window.
+compliant instead of Degraded. The lenient reading is kept, and stated in the window (ⓘ button).
 
 ### 9.2 FIG 0/8
 

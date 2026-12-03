@@ -21,6 +21,9 @@
 
 #include <QCloseEvent>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLabel>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QPainter>
@@ -553,9 +556,8 @@ void EDIScopeQtFIGWindow::Refresh() {
 		capacity = "the repetition rates can be expected to be about half of the nominal rates, declining towards one third (around 60 components)";
 	else
 		capacity = "the repetition rates can be expected to be about one third of the nominal rates - the minimum allowed";
-	capacity_label->setText("ETSI TS 103 176 V2.6.1 clause 4 and table 1, ETSI EN 300 401 V2.2.1 (see ⓘ). Intervals in whole 96 ms transmission frames. Verdicts: "
-			"✓ at the nominal rate, ~ slower but not below one third of it (the minimum allowed; none for FIG 0/0), ✗ below. With " +
-			QString::number(snapshot.components) + " service components, " + capacity + ".");
+	// (the standards and the meaning of the verdicts: the ⓘ button, ShowStandards)
+	capacity_label->setText("With " + QString::number(snapshot.components) + " service components, " + capacity + " - ETSI TS 103 176 clause 4.");
 
 	// --- checks: repetition (the conformity ones in their own tab, see RefreshConformity) ---
 	int repetition_checks = 0;
@@ -650,28 +652,72 @@ void EDIScopeQtFIGWindow::RefreshAnomalies() {
 
 // the standards the analysis follows (doc/fig-analysis.md section 1)
 void EDIScopeQtFIGWindow::ShowStandards() {
-	QMessageBox box(this);
-	box.setWindowTitle("FIG Analysis - standards");
-	box.setIcon(QMessageBox::Information);
-	box.setTextFormat(Qt::RichText);
-	box.setText("<b>Standards followed by the FIG analysis</b>");
-	box.setInformativeText(
-			"<table cellspacing=\"4\">"
-			"<tr><td><b>ETSI EN&nbsp;300&nbsp;401 V2.2.1</b> (2026-06)</td><td>DAB system: FIB and FIG structure, transmission frames (clauses 5.1, 5.2), "
-			"MCI every 96 ms, also during a reconfiguration (6.1), FIG 0/0 position and change flags (6.4.1), multiplex reconfiguration (6.5), "
-			"syntax of each FIG (6, 8)</td></tr>"
-			"<tr><td><b>ETSI TS&nbsp;103&nbsp;176 V2.6.1</b> (2026-07)</td><td>Rules of implementation of the service information: nominal repetition "
-			"rates and their \"one third\" minimum (clause 4, table 1), databases and CEI (5), announcements (7)</td></tr>"
-			"<tr><td><b>ETSI TS&nbsp;101&nbsp;756 V2.5.1</b> (2025-06)</td><td>Registered tables; FIC coding rules (annex D)</td></tr>"
-			"<tr><td><b>ETSI TS&nbsp;102&nbsp;693 V1.1.2</b> (2009-11)</td><td>EDI: <i>deti</i> TAG item, frame counter (DLFC)</td></tr>"
-			"<tr><td><b>ETSI TS&nbsp;104&nbsp;089 V1.1.1</b> (2024-09)</td><td>Emergency warning system: FIG 0/15 repetition (clause 6.6)</td></tr>"
-			"<tr><td><b>ETS&nbsp;300&nbsp;799</b> (1997-09)</td><td>ETI: frame characterization (FCT, FP)</td></tr>"
-			"</table><br>"
-			"A repetition rate is read as the longest interval allowed between two occurrences of each entity (any window that long holds at "
-			"least one), in whole 96 ms transmission frames. The rules and their interpretations: "
-			"<a href=\"https://github.com/YoannQueret/ediscope/blob/master/doc/fig-analysis.md\">doc/fig-analysis.md</a>");
-	box.setTextInteractionFlags(Qt::TextBrowserInteraction);
-	box.exec();
+	QDialog dialog(this);
+	dialog.setWindowTitle("FIG Analysis - standards and verdicts");
+	QVBoxLayout *layout = new QVBoxLayout(&dialog);
+	layout->setContentsMargins(22, 18, 22, 16);
+	layout->setSpacing(14);
+
+	// one row per standard: its name and version on the left, what it is used for on the right
+	auto standard = [](const char *name, const char *version, const char *use) {
+		return QString("<tr><td style=\"padding: 6px 18px 6px 0; white-space: nowrap;\" valign=\"top\"><b>%1</b><br>%2</td>"
+				"<td style=\"padding: 6px 0;\" valign=\"top\">%3</td></tr>").arg(name, version, use);
+	};
+	// one row per verdict: its symbol, then what it means
+	auto verdict = [](const char *symbol, const char *meaning) {
+		return QString("<tr><td style=\"padding: 3px 14px 3px 0;\" valign=\"top\" align=\"center\"><b>%1</b></td>"
+				"<td style=\"padding: 3px 0;\" valign=\"top\">%2</td></tr>").arg(symbol, meaning);
+	};
+
+	QString html =
+			"<h3 style=\"margin-top: 0;\">Standards followed</h3>"
+			"<table cellspacing=\"0\">" +
+			standard("ETSI EN&nbsp;300&nbsp;401", "V2.2.1 (2026-06)", "DAB system: FIB and FIG structure, transmission frames (clauses 5.1, 5.2); "
+					"MCI every 96 ms, also during a reconfiguration (6.1); FIG 0/0 and 0/7 (6.4); multiplex reconfiguration (6.5); syntax of each FIG (6, 8)") +
+			standard("ETSI TS&nbsp;103&nbsp;176", "V2.6.1 (2026-07)", "Rules of implementation of the service information: nominal repetition rates "
+					"and their \"one third\" minimum (clause 4, table 1), databases and CEI (5), announcements (7)") +
+			standard("ETSI TS&nbsp;101&nbsp;756", "V2.5.1 (2025-06)", "Registered tables; FIC coding rules: FIG 0/0 and 0/7 positions, FIG 0/14, labels, "
+					"coding of the SI FIGs, deprecated FIGs (annex D)") +
+			standard("ETSI TS&nbsp;104&nbsp;089", "V1.1.1 (2024-09)", "Emergency warning system: FIG 0/15 repetition (clause 6.6)") +
+			standard("ETSI TS&nbsp;102&nbsp;693", "V1.1.2 (2009-11)", "EDI: <i>deti</i> TAG item, frame counter (DLFC)") +
+			standard("ETS&nbsp;300&nbsp;799", "1997-09", "ETI: frame characterization (FCT, FP)") +
+			"</table>"
+
+			"<h3>Repetition (ETSI)</h3>"
+			"<p>A repetition rate is read as the longest interval allowed between two occurrences of each entity (any window that "
+			"long holds at least one), in whole 96 ms transmission frames.</p>"
+			"<table cellspacing=\"0\">" +
+			verdict("✓", "at the nominal rate") +
+			verdict("~", "slower, but not below one third of it - the minimum allowed (no such tolerance for FIG 0/0 and FIG 0/7)") +
+			verdict("✗", "below one third of the nominal rate") +
+			"</table>"
+
+			"<h3>Conformity (ETSI)</h3>"
+			"<table cellspacing=\"0\">" +
+			verdict("✓", "the rule is met") +
+			verdict("~", "a recommendation (\"should\") isn't followed") +
+			verdict("✗", "the rule (\"shall\") isn't met") +
+			"</table>"
+
+			"<p>In both tabs: <b>…</b> not enough data yet, <b>—</b> nothing to judge.</p>"
+			"<p>The rules and their interpretations: "
+			"<a href=\"https://github.com/YoannQueret/ediscope/blob/master/doc/fig-analysis.md\">doc/fig-analysis.md</a></p>";
+
+	QLabel *text = new QLabel(html, &dialog);
+	text->setTextFormat(Qt::RichText);
+	text->setWordWrap(true);
+	text->setOpenExternalLinks(true);
+	text->setTextInteractionFlags(Qt::TextBrowserInteraction);
+	// a fixed width and the height that goes with it: a word-wrapped rich text label is otherwise given
+	// too little height, its end cut off
+	text->setFixedWidth(660);
+	text->setMinimumHeight(text->heightForWidth(660));
+	layout->addWidget(text);
+
+	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	layout->addWidget(buttons);
+	dialog.exec();
 }
 
 // the conformity checks and the events of the selected one
