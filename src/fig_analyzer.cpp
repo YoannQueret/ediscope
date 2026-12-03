@@ -56,6 +56,20 @@ static const double MISSING_KEPT_MS = 30 * 60 * 1000;
 // stored in
 static uint64_t Key(uint64_t a, uint64_t b = 0, uint64_t c = 0) {return (a & 0xFFFF) << 48 | (b & 0xFFFFFFFF) << 16 | (c & 0xFFFF);}
 
+// a 64-bit key from several values (FNV-1a) - for entities identified by more than Key() can pack
+// (e.g. a database continuation and its content)
+static uint64_t Hash64(const std::string& text, uint64_t value = 0, const uint8_t *bytes = nullptr, size_t len = 0) {
+	uint64_t h = 1469598103934665603ULL;
+	auto add = [&h](uint8_t b) {h = (h ^ b) * 1099511628211ULL;};
+	for(char c : text)
+		add((uint8_t) c);
+	for(int i = 0; i < 8; i++)
+		add((uint8_t) (value >> (8 * i)));
+	for(size_t i = 0; i < len; i++)
+		add(bytes[i]);
+	return h;
+}
+
 static std::string Hex(uint32_t value, int nibbles) {
 	char buf[16];
 	snprintf(buf, sizeof(buf), "%0*X", nibbles, value);
@@ -160,6 +174,7 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/3",    "FIG 0/3",  "MCI, per packet mode component (SCId)",       "every 96 ms", P, 96);
 	AddCheck("0/5",    "FIG 0/5",  "SI, language per component",                  "once per second", P, 1000);
 	AddCheck("0/6db",  "FIG 0/6",  "Long form, database definition",              "all information at least every 2 minutes", P, 120000);
+	AddCheck("0/6dbc", "FIG 0/6",  "Long form, database continuations",           "all information at least every 2 minutes", P, 120000);
 	AddCheck("0/6act", "FIG 0/6",  "Activation state of each linkage set",        "at least every 10 seconds", P, 10000);
 	AddCheck("0/6cei", "FIG 0/6",  "Short form, CEI",                             "once per second for 5 seconds", B, 1000, 5000);
 	// TS 101 756 annex D.2.1: FIG 0/7 follows FIG 0/0, "When there is a reconfiguration, these positions
@@ -182,8 +197,10 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/19e",  "FIG 0/19", "End of announcement",                         "10 times per second for 2 seconds", B, 100, 2000);
 	AddCheck("0/20",   "FIG 0/20", "SI, service component information",           "once per second", P, 1000);
 	AddCheck("0/21db", "FIG 0/21", "Long form, database definition",              "all information at least every 2 minutes", P, 120000);
+	AddCheck("0/21dbc","FIG 0/21", "Long form, database continuations",           "all information at least every 2 minutes", P, 120000);
 	AddCheck("0/21cei","FIG 0/21", "Short form, CEI",                             "once per second for 5 seconds", B, 1000, 5000);
 	AddCheck("0/24db", "FIG 0/24", "Long form, database definition",              "all information at least every 2 minutes", P, 120000);
+	AddCheck("0/24dbc","FIG 0/24", "Long form, database continuations",           "all information at least every 2 minutes", P, 120000);
 	AddCheck("0/24cei","FIG 0/24", "Short form, CEI",                             "once per second for 5 seconds", B, 1000, 5000);
 	AddCheck("0/25",   "FIG 0/25", "SI, OE announcement support",                 "once per second", P, 1000);
 	AddCheck("0/26s",  "FIG 0/26", "Start of OE announcement",                    "10 times per second for 5 seconds", B, 100, 5000);
@@ -201,12 +218,19 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("mcisvc", "FIG 0/7",  "MCI completeness, services",                  "FIG 0/7 Services = the services signalled by FIG 0/2 (EN 300 401 clause 6.4.2)", B, 0);
 	AddCheck("mciref", "FIG 0/2",  "MCI completeness, components",                "every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) of FIG 0/2 signalled (EN 300 401 clauses 6.2.1, 6.3.2)", B, 0);
 	AddCheck("mcifec", "FIG 0/14", "MCI completeness, packet mode sub-channels",  "FIG 0/14 for every sub-channel carrying packet mode components (EN 300 401 clause 6.2.2)", B, 0);
+	// EN 300 401 clause 6.1: "During the six second period of the reconfiguration, the MCI that describes
+	// the next configuration (...) shall be signalled within two consecutive 96ms periods" - FIG 0/8 and
+	// 0/13 "within the one second repetition period"; judged while a reconfiguration is announced
+	AddCheck("nmci",   "MCI next",  "MCI of the next configuration (C/N = 1)",    "within two consecutive 96 ms periods, during the reconfiguration (EN 300 401 clause 6.1)", P, 2 * 96);
+	AddCheck("nmci1s", "MCI next",  "FIG 0/8 and 0/13 of the next configuration", "within the one second repetition period, during the reconfiguration (EN 300 401 clause 6.1)", P, 1000);
 	// "should": a finding Degraded, not Not compliant (doc section 9.6)
 	AddCheck("0/6e10", "FIG 0/6",  "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.2.4.1)", B, 0);
 	AddCheck("0/21e10","FIG 0/21", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.4.4.1)", B, 0);
 	AddCheck("0/24e10","FIG 0/24", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.3.4.1)", B, 0);
 	AddCheck("0/813",  "FIG 0/13", "FIG 0/8 and 0/13 in the same CIF",            "FIG 0/8 and FIG 0/13 of a component in the FIBs of the same CIF (should, EN 300 401 clause 6.1)", B, 0);
 	checks["0/0"].no_allowance = true;
+	for(const char *id : {"0/6dbc", "0/21dbc", "0/24dbc"})
+		checks[id].no_first_wait = true;
 	// "for the duration of the announcement" (EN 300 401 clause 8.1.6.2): an announcement in progress
 	// without its continuation is a fault however long it lasts, not a signalling that stopped
 	checks["0/19c"].announcement = true;
@@ -852,13 +876,17 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = 3 + (data[offset + 2] & 0x0F) * (pd ? 4 : (ils ? 3 : 2));
 			if(!fits(offset, field_len))
 				break;
+			const uint8_t *field = data + offset;
 			offset += field_len;
 
 			Occurrence("0/6act", key, name);
-			if(cn)
+			if(cn) {
 				Continuation("0/6db", key, name);
-			else
+				// its content without the LA flag (the activation state may change)
+				DatabaseContinuation("0/6dbc", key, name + ", " + std::to_string(field[2] & 0x0F) + " Id(s)", field, field_len, 0, 0x40);
+			} else {
 				Occurrence("0/6db", key, name);
+			}
 		}
 		return;
 	case 21:
@@ -880,6 +908,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				}
 				uint16_t id = data[offset] << 8 | data[offset + 1];
 				int rm = (data[offset + 2] >> 4) & 0x0F;
+				const uint8_t *fi = data + offset;
 				offset += 3 + length_of_freq_list;
 
 				static const char *ranges[16] = {"DAB", "?", "?", "?", "?", "?", "DRM", "?", "FM", "?", "?", "?", "?", "?", "AMSS", "?"};
@@ -892,6 +921,8 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 						CEI("0/21cei", key, name);
 				} else if(cn) {
 					Continuation("0/21db", key, name);
+					// its content without the continuity flag
+					DatabaseContinuation("0/21dbc", key, name + ", list of " + std::to_string(length_of_freq_list) + " byte(s)", fi, 3 + length_of_freq_list, 2, 0x08);
 				} else {
 					Occurrence("0/21db", key, name);
 				}
@@ -908,6 +939,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = sid_len + 1 + number_of_eids * 2;
 			if(!fits(offset, field_len))
 				break;
+			const uint8_t *field = data + offset;
 			offset += field_len;
 
 			uint64_t key = Key(oe ? 2 | pd : pd, sid);
@@ -919,6 +951,10 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 					CEI("0/24cei", key, name);
 			} else if(cn) {
 				Continuation("0/24db", key, name);
+				std::string eids;
+				for(int e = 0; e < number_of_eids; e++)
+					eids += (e ? " " : "") + Hex(field[sid_len + 1 + 2 * e] << 8 | field[sid_len + 2 + 2 * e], 4);
+				DatabaseContinuation("0/24dbc", key, name + ", EId(s) " + eids, field, field_len, -1, 0);
 			} else {
 				Occurrence("0/24db", key, name);
 			}
@@ -966,6 +1002,7 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	if(ext == 7 && cn && !oe && len >= 2 && reconf.announced) {
 		reconf.next07_services = data[0] >> 2;
 		reconf.next07_count = (data[0] & 0x03) << 8 | data[1];
+		Occurrence("nmci", Hash64("0/7"), "FIG 0/7");
 	}
 	if(oe || (cn && !next_mci))
 		return;
@@ -1498,6 +1535,33 @@ void FIGAnalyzer::MCI(bool cn, const std::string& check_id, uint64_t key, const 
 	reconf.next_entities[check_id].insert(key);
 	if(reconf.next_first_ms < 0)
 		reconf.next_first_ms = now_ms;
+	// its repetition, while the reconfiguration is announced (see SuspendNextConfiguration)
+	bool slow = check_id == "0/8p" || check_id == "0/8d" || check_id == "0/13";
+	Occurrence(slow ? "nmci1s" : "nmci", Hash64(check_id, key), checks[check_id].fig + " " + name);
+}
+
+// the reconfiguration is over (switched, or withdrawn): the MCI of the next configuration is no longer
+// expected - the interval since the last occurrence of each of its entities ends here
+void FIGAnalyzer::SuspendNextConfiguration() {
+	for(const char *id : {"nmci", "nmci1s"}) {
+		std::vector<uint64_t> keys;
+		for(const std::pair<const uint64_t, Entity>& kv : checks[id].entities)
+			keys.push_back(kv.first);
+		for(uint64_t key : keys)
+			SuspendContinuation(id, key, true);
+	}
+}
+
+// A database continuation (C/N = 1): its content, recurring like all information of the database "at
+// least every 2 minutes" - an entity per key and content (a content changing without a CEI is a new
+// one: the former one is overdue). mask_byte/mask: bits of the field left out (a flag that may change).
+void FIGAnalyzer::DatabaseContinuation(const std::string& check_id, uint64_t key, const std::string& name, const uint8_t *field, size_t field_len, int mask_byte, uint8_t mask) {
+	std::vector<uint8_t> content(field, field + field_len);
+	if(mask_byte >= 0 && (size_t) mask_byte < content.size())
+		content[mask_byte] &= ~mask;
+	uint64_t entity_key = Hash64(check_id, key, content.data(), content.size());
+	Occurrence(check_id, entity_key, name);
+	checks[check_id].entities[entity_key].db_key = key;
 }
 
 // FIG 0/0 with change flags: the next configuration applies from "the earliest CIF of which the lower
@@ -1540,6 +1604,7 @@ std::string FIGAnalyzer::LegacyFlagsNote(int legacy_flags) {
 
 // FIG 0/0 without change flags while a reconfiguration was announced (before its CIF): withdrawn
 void FIGAnalyzer::ReconfigurationWithdrawn() {
+	SuspendNextConfiguration();
 	Event& event = OpenEvent("reconf", "Ensemble", "Reconfiguration announced, then withdrawn", 0, 0, false);
 	event.fixed = true;
 	event.complete = true;
@@ -1563,6 +1628,7 @@ void FIGAnalyzer::ReconfigurationWithdrawn() {
 // complete (2 s - its MCI is sent at least every 192 ms, FIG 0/8 and 0/13 every second), with no
 // missing data; else the usual rule applies (no longer signalled, 7.3).
 void FIGAnalyzer::Reconfigure() {
+	SuspendNextConfiguration();
 	bool complete = reconf.next_first_ms >= 0 && now_ms - reconf.next_first_ms >= 2000 && !MissingBetween(reconf.next_first_ms, now_ms);
 	// FIG 0/8 and 0/13 of the next configuration are signalled once per second - and still within the
 	// "one third" minimum every 3 s: complete for them only when seen for longer than that
@@ -1792,6 +1858,11 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 		db_checks = {"0/21db"};
 	else if(check_id == "0/24cei")
 		db_checks = {"0/24db"};
+	// its continuations too (an entity per content, see DatabaseContinuation)
+	std::string dbc_check = check_id == "0/6cei" ? "0/6dbc" : check_id == "0/21cei" ? "0/21dbc" : "0/24dbc";
+	for(std::pair<const uint64_t, Entity>& kv : checks[dbc_check].entities)
+		if(kv.second.db_key == key && kv.second.gaps.count)
+			kv.second.removal = Removal::CEI;
 	for(const std::string& db_check : db_checks) {
 		std::map<uint64_t, Entity>& entities = checks[db_check].entities;
 		std::map<uint64_t, Entity>::iterator eit = entities.find(key);
@@ -2284,7 +2355,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 						e.state = entity.removal == Removal::RECONFIGURATION ? "removed by the reconfiguration" : "deleted by a CEI";
 						current_counts = false;
 					} else if(entity.suspended) {
-						e.state = "no announcement in progress";
+						e.state = kv.first == "nmci" || kv.first == "nmci1s" ? "no reconfiguration announced" : "no announcement in progress";
 						current_counts = false;
 					} else if(!measurable) {
 						e.unmeasurable++;
@@ -2303,7 +2374,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					// later is taken as new, e.g. added by a reconfiguration), and if no reconfiguration came
 					// first (it may have added it)
 					double verdict_gap_ms = std::max(entity.verdict_gap_ms, current_verdict_ms);
-					if(slow && (first_switch_ms < 0 || entity.gaps.first_ms <= first_switch_ms)) {
+					if(slow && !check.no_first_wait && (first_switch_ms < 0 || entity.gaps.first_ms <= first_switch_ms)) {
 						double first_ms = MeasureGap(0, entity.gaps.first_ms, limit_ms, measurable);
 						if(!measurable) {
 							e.unmeasurable++;

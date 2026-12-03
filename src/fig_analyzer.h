@@ -215,6 +215,7 @@ private:
 		// repetition (anchor_ms) rather than from the last occurrence
 		bool suspended = false;
 		double anchor_ms = -1;
+		uint64_t db_key = 0;		// database continuation: the key it belongs to (see DatabaseContinuation)
 	};
 
 	struct Check {
@@ -227,6 +228,7 @@ private:
 		bool strict;				// periodic: no "one third" tolerance (beyond the nominal: FAIL)
 		bool no_allowance = false;	// periodic: no reconfiguration allowance (FIG 0/0)
 		bool evaluated = false;		// findings check: evaluated at least once (OK while no finding)
+		bool no_first_wait = false;	// slow check whose entities may legitimately appear at any time (database continuations: a new content)
 		bool announcement = false;	// announcement continuation: expected for the whole announcement, never "no longer signalled"
 		std::map<uint64_t, Entity> entities;
 		int events;
@@ -391,6 +393,8 @@ private:
 	void SuspendContinuation(const std::string& check_id, uint64_t key, bool close);
 	void ResumeContinuation(const std::string& check_id, uint64_t key, const std::string& name, double from_ms);
 	void Continuation(const std::string& check_id, uint64_t key, const std::string& name);
+	void DatabaseContinuation(const std::string& check_id, uint64_t key, const std::string& name, const uint8_t *field, size_t field_len, int mask_byte, uint8_t mask);
+	void SuspendNextConfiguration();
 	void MCI(bool cn, const std::string& check_id, uint64_t key, const std::string& name);
 	void ReconfigurationAnnounced(int flags, int occurrence, int cif_low);
 	static std::string LegacyFlagsNote(int legacy_flags);

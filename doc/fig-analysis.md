@@ -230,6 +230,9 @@ once.
 | Service linking database | 0/6 | P/D + S/H + ILS + LSN | 2 min | all information at least every 2 minutes |
 | Frequency information database | 0/21 | OE + Id + R&M | 2 min | all information at least every 2 minutes |
 | OE services database | 0/24 | OE + P/D + SId | 2 min | all information at least every 2 minutes |
+| Database continuations | 0/6, 0/21, 0/24 | the key + the content of the continuation | 2 min | all information at least every 2 minutes |
+| MCI of the next configuration | 0/1, 0/2, 0/3, 0/7, 0/14 (C/N = 1) | as for the current configuration | 192 ms | within two consecutive 96 ms periods, while a reconfiguration is announced (EN 300 401 clause 6.1) |
+| FIG 0/8 and 0/13 of the next configuration | 0/8, 0/13 (C/N = 1) | as for the current configuration | 1 s | within the one second repetition period, while a reconfiguration is announced (EN 300 401 clause 6.1) |
 | Announcement continuation | 0/19 / 0/26 | the cluster (0/26: OE cluster + target SId) | 1 s | once per second |
 | EWS information | 0/15 | the ensemble's EWS signalling (any FIG 0/15) | 1 s | all information once per second (TS 104 089 clause 6.6.1) |
 
@@ -273,7 +276,7 @@ clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N 
   form; FIG 0/21: FI list with a frequency list; FIG 0/24: Number of EIds ≠ 0). This measures the
   "all information at least every 2 minutes" cycle. Several FI lists of the same key in the same
   FIG count once.
-- **Continuations** (C/N = 1) are not cycle occurrences. A key seen only in continuations, never
+- **Continuations** (C/N = 1) are not cycle occurrences of the key. A key seen only in continuations, never
   with a start of database, is reported as a finding (state "no start of database"): receivers
   following the standard ignore it. As the analysis may start in the middle of a cycle, it is
   judged like the wait for a first occurrence, from the start of the analysis - or, for a key first
@@ -298,8 +301,16 @@ clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N 
   transmission frames), it is a finding (check "Database entry within 10 s", 5.5), Degraded - a
   "should" (9.6).
 
-Not verified: that every Id of a continuation recurs within 2 minutes. Only the start of database
-of each key is measured.
+- **Recurrence of the continuations:** "all information at least every 2 minutes" covers the
+  continuations too. Each continuation is an entity of its own (check "Long form, database
+  continuations"): its key **and its content** - FIG 0/6: the long form field (its Id list), the LA
+  flag left out (the activation state may change); FIG 0/21: the FI list entry (R&M, frequency
+  list), the continuity flag left out; FIG 0/24: the field (CAId, EIds). Judged like the start of
+  database (2 min nominal, 7.2). A content that changes without a CEI is a new entity - the former
+  one, no longer sent, becomes overdue, Not compliant: "When a database entry needs to be changed,
+  the CEI is signalled" (TS 103 176 clauses 5.2.4.2, 5.3.4.2, 5.4.4.2). A CEI deletes the
+  continuations of its key as well (deleted by a CEI). The wait for a first occurrence (7.2) isn't
+  counted for continuations: a content may legitimately appear at any time (after a CEI).
 
 ### 5.3 Announcements: FIG 0/19, 0/26
 
@@ -371,6 +382,19 @@ Its verdict is OK, or Not compliant if:
 - it was announced with change flags "01" or "10" (see above);
 - an MCI entity of the old configuration only is still signalled (C/N = 0) within 1 s of the
   switch: the next configuration wasn't applied at the announced CIF.
+
+**Repetition of the next configuration:** "During the six second period of the reconfiguration, the
+MCI that describes the next configuration (see clause 6.5) shall be signalled within two
+consecutive 96ms periods (...) For the MCI signalled at the slower rate, that is FIG 0/8 and FIG
+0/13 for data applications, both the current and the next configuration shall be signalled within
+the one second repetition period" (EN 300 401 clause 6.1). While a reconfiguration is announced,
+each MCI entity with C/N = 1 (FIG 0/1, 0/2, 0/3, 0/7, 0/14) is judged with a nominal interval of
+192 ms, FIG 0/8 and 0/13 with 1 s (FIG 0/8 for all components, as for the current configuration,
+9.2) - with the "one third" rule (7.2). At the switch, or when the announcement is withdrawn, the
+last interval of each ends; between reconfigurations they aren't expected (state "no
+reconfiguration announced"), and the next announcement judges them again from their next interval.
+The first interval of an announcement (from its start to the first next-configuration MCI) isn't
+judged.
 
 In an ensemble signalling FIG 0/7, its FIG 0/7 of the next configuration (C/N = 1), which
 "alternately signals the Current and Next configurations in each transmission frame" during the
@@ -521,10 +545,10 @@ compliant directly.
 
 - The **current interval** (since the last occurrence) counts as soon as it exceeds a limit: a FIG
   that stops being sent is caught without waiting for its next occurrence.
-- **Wait for the first occurrence** (checks of 10 s and 2 min): the time from the start of the
-  analysis to an entity's first occurrence counts as an interval, since the entity was missing at
-  least that long, **but only if it is within the degraded limit** and **no reconfiguration came
-  first** (5.4: it may have added the entity). An entity first seen later is considered new (e.g. a
+- **Wait for the first occurrence** (checks of 10 s and 2 min, except the database continuations,
+  5.2): the time from the start of the analysis to an entity's first occurrence counts as an
+  interval, since the entity was missing at least that long, **but only if it is within the
+  degraded limit** and **no reconfiguration came first** (5.4: it may have added the entity). An entity first seen later is considered new (e.g. a
   linkage set added by a reconfiguration) and judged from its next interval on.
 - **Reconfiguration:** EN 300 401 clause 6.1 lets the complete current configuration be
   signalled only once over two 96 ms periods while the next configuration is being signalled. While
@@ -694,10 +718,9 @@ a shorter one allowed, only pointed out in the note of the event (5.4).
 
 - FIG 0/4 (conditional access, MCI) and FIG types 3 to 7 are listed in the FIGs tab, without a
   requirement.
-- The repetition of the next configuration (MCI with C/N = 1) is not checked: it is only used to
-  tell what a reconfiguration removes (5.4), and for its effect on the current configuration
-  during a reconfiguration (7.2).
-- The completeness of database continuations (5.2).
+- The completeness of a database entry: which continuations a key should have can't be told (TS
+  103 176: "The receiver will never know that the database is complete") - each one seen is judged
+  on its recurrence (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
 - The completeness of the MCI beyond 5.5: the service components (FIG 0/8) and user applications
