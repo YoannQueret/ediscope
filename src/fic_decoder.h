@@ -77,6 +77,16 @@ struct FIC_LABEL {
 	}
 };
 
+// what a FIG 1 / FIG 2 label is the label of (EN 300 401 clause 8.1.14)
+struct FIC_LABEL_ID {
+	int extension = -1;		// 0: ensemble, 1: programme service, 4: service component, 5: data service, 6: X-PAD user application
+	bool pd = false;		// 32-bit SId
+	uint32_t id = 0;		// EId or SId
+	int scids = 0;
+	int xpad_type = 0;
+	uint64_t Key() const {return (uint64_t) extension << 48 | (uint64_t) pd << 47 | (uint64_t) scids << 40 | (uint64_t) xpad_type << 32 | id;}
+};
+
 struct FIC_SUBCHANNEL {
 	size_t start;
 	size_t size;
@@ -234,6 +244,7 @@ struct FIC_SERVICE {
 
 	// liveness, as (re)announced by FIG 0/2 - used to detect hot removal of this service
 	bool seen_in_fig0_2;
+	bool public_prominence;	// PP flag of FIG 0/2 (EN 300 401 V2.2.1)
 	std::chrono::steady_clock::time_point last_seen_fig0_2;
 
 	static const int sid_none = -1;
@@ -248,7 +259,7 @@ struct FIC_SERVICE {
 
 	static const int ecc_none = -1;
 
-	FIC_SERVICE() : sid(sid_none), pri_comp_subchid(pri_comp_subchid_none), pty_static(pty_none), pty_dynamic(pty_none), asu_flags(asu_flags_none), ecc(ecc_none), seen_in_fig0_2(false) {}
+	FIC_SERVICE() : sid(sid_none), pri_comp_subchid(pri_comp_subchid_none), pty_static(pty_none), pty_dynamic(pty_none), asu_flags(asu_flags_none), ecc(ecc_none), seen_in_fig0_2(false), public_prominence(false) {}
 };
 
 struct LISTED_SERVICE {
@@ -272,6 +283,7 @@ struct LISTED_SERVICE {
 
 	int pri_comp_subchid;	// only used for sorting
 	bool multi_comps;
+	bool public_prominence;	// PP flag of FIG 0/2 (EN 300 401 V2.2.1): designated by the media regulator
 
 	static const int sid_none = -1;
 	bool IsNone() const {return sid == sid_none;}
@@ -299,7 +311,8 @@ struct LISTED_SERVICE {
 		is_audio(true),
 		subchid(AUDIO_SERVICE::subchid_none),
 		pri_comp_subchid(AUDIO_SERVICE::subchid_none),
-		multi_comps(false)
+		multi_comps(false),
+		public_prominence(false)
 	{}
 
 	bool operator<(const LISTED_SERVICE & service) const {
@@ -331,11 +344,12 @@ struct FIC_LINKED_SERVICE {
 	uint32_t id;
 	int ecc;	// only ever set for DAB_SID / RDS_PI in an international (ILS) set - ecc_none otherwise
 	bool id_lsb_only;	// DRM_AMSS_ID: national set - the byte that would carry its most significant byte isn't there
+	bool low_preference;	// IdLP of its Id list (EN 300 401 V2.2.1): the identifiers have a low preference level
 
 	static const int ecc_none = -1;
-	FIC_LINKED_SERVICE() : type(DAB_SID), id(0), ecc(ecc_none), id_lsb_only(false) {}
+	FIC_LINKED_SERVICE() : type(DAB_SID), id(0), ecc(ecc_none), id_lsb_only(false), low_preference(false) {}
 
-	bool operator==(const FIC_LINKED_SERVICE& o) const {return type == o.type && id == o.id && ecc == o.ecc && id_lsb_only == o.id_lsb_only;}
+	bool operator==(const FIC_LINKED_SERVICE& o) const {return type == o.type && id == o.id && ecc == o.ecc && id_lsb_only == o.id_lsb_only && low_preference == o.low_preference;}
 	bool operator!=(const FIC_LINKED_SERVICE& o) const {return !(*this == o);}
 };
 
@@ -540,6 +554,7 @@ public:
 	// service's primary component (SCIdS 0) - e.g. 0x007 "EPG" for SPI, 0x44a "Journaline", etc.
 	// - so a data service can be labelled by what it actually carries, not just "(data service)"
 	virtual void FICChangeDataServiceUAType(uint32_t /*sid*/, int /*ua_type*/) {}
+	virtual void FICChangeDataServiceLabel(uint32_t /*sid*/, const FIC_LABEL& /*label*/) {}
 
 	// a data sub-channel's primary component (SCIdS 0) has been confirmed (FIG 0/13, P/D=1,
 	// UserApplicationType 0x007 "EPG", see ETSI TS 102 371) to carry an SPI service in MSC
@@ -611,10 +626,8 @@ private:
 
 	void ProcessFIG1(const uint8_t *data, size_t len);
 	void ProcessFIG2(const uint8_t *data, size_t len);
-	void UpdateLabel(int ext, uint16_t id, int scids, const FIC_LABEL& label);
-	void ProcessFIG1_0(uint16_t eid, const FIC_LABEL& label);
-	void ProcessFIG1_1(uint16_t sid, const FIC_LABEL& label);
-	void ProcessFIG1_4(uint16_t sid, int scids, const FIC_LABEL& label);
+	static bool ParseLabelIdentifier(int extension, const uint8_t *data, size_t len, FIC_LABEL_ID& id, size_t& len_id);
+	void ApplyLabel(const FIC_LABEL_ID& id, const FIC_LABEL& part, bool fig2);
 
 	FIC_SUBCHANNEL& GetSubchannel(int subchid);
 	void UpdateSubchannel(int subchid);
@@ -659,7 +672,9 @@ private:
 		std::vector<uint8_t> segments[8];
 		uint8_t received = 0;	// bit n: segment n received
 	};
-	std::map<int64_t, FIG2_ASSEMBLY> fig2_assemblies;
+	std::map<uint64_t, FIG2_ASSEMBLY> fig2_assemblies;	// key: FIC_LABEL_ID::Key()
+	// the labels not kept with a service: data service components, data services, X-PAD user applications
+	std::map<uint64_t, FIC_LABEL> other_labels;		// key: FIC_LABEL_ID::Key()
 	fic_oe_announcement_supports_t oe_announcement_supports;	// from FIG 0/25
 	fic_oe_asw_clusters_t oe_asw_clusters;				// from FIG 0/26
 

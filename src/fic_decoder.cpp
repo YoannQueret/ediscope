@@ -52,6 +52,7 @@ void FICDecoder::Reset() {
 	frequency_infos.clear();
 	oe_services.clear();
 	fig2_assemblies.clear();
+	other_labels.clear();
 	oe_announcement_supports.clear();
 	oe_asw_clusters.clear();
 	utc_dt = FIC_DAB_DT();
@@ -85,6 +86,9 @@ void FICDecoder::ProcessFIB(const uint8_t *data) {
 		int type = data[offset] >> 5;
 		size_t len = data[offset] & 0x1F;
 		offset++;
+		// a FIG running past the end of the FIB data field: the rest of the FIB can't be trusted
+		if(offset + len > 30)
+			break;
 
 		switch(type) {
 		case 0:
@@ -242,6 +246,9 @@ void FICDecoder::ProcessFIG0_1(const uint8_t *data, size_t len) {
 
 	// iterate through all sub-channels
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 3 > len || offset + (data[offset + 2] & 0x80 ? 4 : 3) > len)
+			break;
 		int subchid = data[offset] >> 2;
 		size_t start_address = (data[offset] & 0x03) << 8 | data[offset + 1];
 		offset += 2;
@@ -312,14 +319,24 @@ void FICDecoder::ProcessFIG0_2(const uint8_t *data, size_t len) {
 
 	// iterate through all services
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 3 > len || offset + 3 + (data[offset + 2] & 0x0F) * 2 > len)
+			break;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		offset += 2;
 
+		// PP (Public Prominence, EN 300 401 V2.2.1): designated as a service of public prominence
+		bool public_prominence = data[offset] & 0x80;
 		size_t num_service_comps = data[offset++] & 0x0F;
 
 		// FIG 0/2 lists all currently valid services on every cycle, so its (re)appearance
 		// is used as the liveness signal to detect a service being hot-removed from the ensemble
 		FIC_SERVICE& live_service = GetService(sid);
+		if(live_service.public_prominence != public_prominence) {
+			live_service.public_prominence = public_prominence;
+			Log("SId " + StringTools::IntToHex(sid, 4) + ": " + (public_prominence ? "designated" : "not designated") + " as a service of public prominence (PP)");
+			UpdateService(live_service);
+		}
 		live_service.seen_in_fig0_2 = true;
 		live_service.last_seen_fig0_2 = std::chrono::steady_clock::now();
 
@@ -461,6 +478,9 @@ void FICDecoder::ProcessFIG0_2_Data(const uint8_t *data, size_t len) {
 
 	// iterate through all data services
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 5 > len || offset + 5 + (data[offset + 4] & 0x0F) * 2 > len)
+			break;
 		uint32_t sid32 = (uint32_t) data[offset] << 24 | (uint32_t) data[offset + 1] << 16 |
 				(uint32_t) data[offset + 2] << 8 | data[offset + 3];
 		offset += 4;
@@ -495,6 +515,9 @@ void FICDecoder::ProcessFIG0_3(const uint8_t *data, size_t len) {
 	// data" (TMid=3) data service component found in FIG 0/2 (data mode).
 
 	for(size_t offset = 0; offset + 5 <= len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + (data[offset + 1] & 0x01 ? 7 : 5) > len)
+			break;
 		int scid = data[offset] << 4 | (data[offset + 1] >> 4);
 		bool scca_flag = data[offset + 1] & 0x01;
 		int subchid = data[offset + 3] >> 2;
@@ -523,6 +546,9 @@ void FICDecoder::ProcessFIG0_5(const uint8_t *data, size_t len) {
 
 	// iterate through all components
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + (data[offset] & 0x80 ? 3 : 2) > len)
+			break;
 		bool ls_flag = data[offset] & 0x80;
 		if(ls_flag) {
 			// long form - skipped, as not relevant
@@ -558,6 +584,9 @@ void FICDecoder::ProcessFIG0_8(const uint8_t *data, size_t len) {
 
 	// iterate through all service components
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 4 > len || offset + 3 + (data[offset + 3] & 0x80 ? 2 : 1) + (data[offset + 2] & 0x80 ? 1 : 0) > len)
+			break;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		offset += 2;
 
@@ -732,6 +761,9 @@ void FICDecoder::ProcessFIG0_13(const uint8_t *data, size_t len) {
 
 	// iterate through all service components
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 3 > len)
+			return;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		offset += 2;
 
@@ -741,6 +773,9 @@ void FICDecoder::ProcessFIG0_13(const uint8_t *data, size_t len) {
 
 		// iterate through all user applications
 		for(size_t scids_ua = 0; scids_ua < num_scids_uas; scids_ua++) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+			if(offset + 2 > len || offset + 2 + (data[offset + 1] & 0x1F) > len)
+				return;
 			int ua_type = data[offset] << 3 | data[offset + 1] >> 5;
 			size_t ua_data_length = data[offset + 1] & 0x1F;
 			offset += 2;
@@ -829,6 +864,9 @@ void FICDecoder::ProcessFIG0_17(const uint8_t *data, size_t len) {
 
 	// iterate through all services
 	for(size_t offset = 0; offset < len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + 4 > len || offset + 4 + (data[offset + 2] & 0x20 ? 1 : 0) + (data[offset + 2] & 0x10 ? 1 : 0) > len)
+			break;
 		uint16_t sid = data[offset] << 8 | data[offset + 1];
 		bool sd = data[offset + 2] & 0x80;
 		bool l_flag = data[offset + 2] & 0x20;
@@ -926,6 +964,9 @@ void FICDecoder::ProcessFIG0_19(const uint8_t *data, size_t len) {
 
 	// iterate through all announcement clusters
 	for(size_t offset = 0; offset + 4 <= len;) {
+		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
+		if(offset + (data[offset + 3] & 0x40 ? 5 : 4) > len)
+			break;
 		uint8_t cid = data[offset];
 		uint16_t asw_flags = data[offset + 1] << 8 | data[offset + 2];
 		bool new_flag = data[offset + 3] & 0x80;
@@ -1110,6 +1151,7 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 		if(offset + 1 > len)
 			break;	// malformed - not enough room for the promised extra byte
 		int idlq = (data[offset] >> 5) & 0x03;
+		bool idlp = data[offset] & 0x10;	// IdLP (EN 300 401 V2.2.1): low preference level of these identifiers
 		int number_of_ids = data[offset] & 0x0F;
 		offset++;
 
@@ -1144,6 +1186,7 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 					FIC_LINKED_SERVICE entry;
 					entry.id = id16;
 					entry.ecc = ecc;
+					entry.low_preference = idlp;
 					switch(idlq) {
 					case 0: entry.type = FIC_LINKED_SERVICE::DAB_SID; break;
 					case 1: entry.type = FIC_LINKED_SERVICE::RDS_PI; break;
@@ -1171,6 +1214,7 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 				} else if(idlq != 2) {	// "10": reserved for future use - not known here
 					// "11": a DRM Service Identifier in the three least significant bytes
 					FIC_LINKED_SERVICE entry;
+					entry.low_preference = idlp;
 					entry.type = idlq == 3 ? FIC_LINKED_SERVICE::DRM_AMSS_ID : FIC_LINKED_SERVICE::DATA_SID;
 					entry.id = idlq == 3 ? id32 & 0xFFFFFF : id32;
 					new_set.members.push_back(entry);
@@ -1426,58 +1470,134 @@ void FICDecoder::ProcessFIG1(const uint8_t *data, size_t len) {
 	data++;
 	len--;
 
-	// ignore other ensembles
+	// b3 is Rfu in EN 300 401 V2 (the OE flag in V1): set, a feature not known here
 	if(header.oe)
 		return;
 
-	// check for (un)supported extension + set ID field len
-	size_t len_id = -1;
-	switch(header.extension) {
-	case 0:	// ensemble
-	case 1:	// programme service
-		len_id = 2;
-		break;
-	case 4:	// service component
-		// programme services only (P/D = 0)
-		if(data[0] & 0x80)
-			return;
-		len_id = 3;
-		break;
-	default:
-//		fprintf(stderr, "FICDecoder: received unsupported FIG 1/%d with %zu field bytes\n", header.extension, len);
+	FIC_LABEL_ID id;
+	size_t len_id;
+	if(!ParseLabelIdentifier(header.extension, data, len, id, len_id))
 		return;
-	}
 
-	// check length
+	// identifier, 16 bytes of label, character flag field
 	size_t len_calced = len_id + 16 + 2;
 	if(len != len_calced) {
 		fprintf(stderr, "FICDecoder: received FIG 1/%d having %zu field bytes (expected: %zu)\n", header.extension, len, len_calced);
 		return;
 	}
 
-	// parse actual label data
 	FIC_LABEL label;
 	label.charset = header.charset;
 	memcpy(label.label, data + len_id, 16);
 	label.short_label_mask = data[len_id + 16] << 8 | data[len_id + 17];
+	ApplyLabel(id, label, false);
+}
 
-
-	// handle extension
-	switch(header.extension) {
-	case 0: {	// ensemble
-		uint16_t eid = data[0] << 8 | data[1];
-		ProcessFIG1_0(eid, label);
-		break; }
-	case 1: {	// programme service
-		uint16_t sid = data[0] << 8 | data[1];
-		ProcessFIG1_1(sid, label);
-		break; }
-	case 4: {	// service component
-		int scids = data[0] & 0x0F;
-		uint16_t sid = data[1] << 8 | data[2];
-		ProcessFIG1_4(sid, scids, label);
-		break; }
+// The identifier field of a FIG 1 / FIG 2 label (EN 300 401 clause 8.1.14): ensemble (EId), programme
+// service (SId), service component (P/D, SCIdS, SId), data service (32-bit SId), X-PAD user
+// application (P/D, SCIdS, SId, X-PAD application type)
+bool FICDecoder::ParseLabelIdentifier(int extension, const uint8_t *data, size_t len, FIC_LABEL_ID& id, size_t& len_id) {
+	id = FIC_LABEL_ID();
+	id.extension = extension;
+	switch(extension) {
+	case 0:
+	case 1:
+		len_id = 2;
+		if(len < len_id)
+			return false;
+		id.id = data[0] << 8 | data[1];
+		return true;
+	case 5:
+		len_id = 4;
+		if(len < len_id)
+			return false;
+		id.pd = true;
+		id.id = (uint32_t) data[0] << 24 | data[1] << 16 | data[2] << 8 | data[3];
+		return true;
+	case 4:
+	case 6: {
+		if(len < 1)
+			return false;
+		id.pd = data[0] & 0x80;
+		id.scids = data[0] & 0x0F;
+		size_t sid_len = id.pd ? 4 : 2;
+		len_id = 1 + sid_len + (extension == 6 ? 1 : 0);
+		if(len < len_id)
+			return false;
+		id.id = id.pd ? (uint32_t) data[1] << 24 | data[2] << 16 | data[3] << 8 | data[4] : (uint32_t) (data[1] << 8 | data[2]);
+		if(extension == 6) {
+			// its Rfu bit "reserved for future use of the associated X-PAD application type"
+			if(data[len_id - 1] & 0x20)
+				return false;
+			id.xpad_type = data[len_id - 1] & 0x1F;
+		}
+		return true; }
+	default:
+		return false;
 	}
+}
+
+// a FIG 1 label (fig2 = false) or a complete FIG 2 extended label: that part of the label, the other
+// one (if any) kept
+void FICDecoder::ApplyLabel(const FIC_LABEL_ID& id, const FIC_LABEL& part, bool fig2) {
+	FIC_LABEL *label;
+	FIC_SERVICE *service = nullptr;
+	std::string what;
+	switch(id.extension) {
+	case 0:
+		label = &ensemble.label;
+		what = "EId " + StringTools::IntToHex(id.id, 4) + ": ensemble";
+		break;
+	case 1:
+		service = &GetService(id.id);
+		label = &service->label;
+		what = "SId " + StringTools::IntToHex(id.id, 4) + ": programme service";
+		break;
+	case 4:
+		if(!id.pd) {
+			service = &GetService(id.id);
+			label = &service->comp_labels[id.scids];
+		} else {
+			label = &other_labels[id.Key()];
+		}
+		what = "SId " + StringTools::IntToHex(id.id, id.pd ? 8 : 4) + ", SCIdS " + std::to_string(id.scids) + ": service component";
+		break;
+	case 5:
+		label = &other_labels[id.Key()];
+		what = "SId " + StringTools::IntToHex(id.id, 8) + ": data service";
+		break;
+	default:	// 6
+		label = &other_labels[id.Key()];
+		what = "SId " + StringTools::IntToHex(id.id, id.pd ? 8 : 4) + ", SCIdS " + std::to_string(id.scids) + ": X-PAD user application (type " +
+				std::to_string(id.xpad_type) + ")";
+		break;
+	}
+
+	FIC_LABEL merged = *label;
+	if(fig2) {
+		merged.ext = part.ext;
+		merged.ext_utf16 = part.ext_utf16;
+	} else {
+		merged.charset = part.charset;
+		memcpy(merged.label, part.label, sizeof(merged.label));
+		merged.short_label_mask = part.short_label_mask;
+	}
+	if(merged == *label)
+		return;
+	*label = merged;
+
+	std::string label_str = ConvertLabelToUTF8(*label, nullptr);
+	std::string short_label_str = ShortLabelUTF8(*label);
+	std::string text = what + (fig2 ? " extended label '" : " label '") + label_str + "'" + (short_label_str.empty() ? "" : " ('" + short_label_str + "')");
+	fprintf(stderr, "FICDecoder: %s\n", text.c_str());
+	Log(text);
+
+	if(service)
+		UpdateService(*service);
+	else if(id.extension == 0)
+		UpdateEnsemble();
+	else if(id.extension == 5)
+		observer->FICChangeDataServiceLabel(id.id, *label);
 }
 
 void FICDecoder::ProcessFIG2(const uint8_t *data, size_t len) {
@@ -1497,28 +1617,14 @@ void FICDecoder::ProcessFIG2(const uint8_t *data, size_t len) {
 	if(!ver)
 		return;
 
-	// the identifier: as for FIG 1 - ensemble, programme service, programme service component
+	// the identifier: as for FIG 1
+	FIC_LABEL_ID id;
 	size_t len_id;
-	switch(extension) {
-	case 0:
-	case 1:
-		len_id = 2;
-		break;
-	case 4:
-		if(len < 1 || (data[0] & 0x80))	// programme services only (P/D = 0)
-			return;
-		len_id = 3;
-		break;
-	default:
+	if(!ParseLabelIdentifier(extension, data, len, id, len_id) || len <= len_id)
 		return;
-	}
-	if(len <= len_id)
-		return;
-	uint16_t id = extension == 4 ? data[1] << 8 | data[2] : data[0] << 8 | data[1];
-	int scids = extension == 4 ? data[0] & 0x0F : 0;
 
 	// reassembly: a new label when the toggle flag changes
-	FIG2_ASSEMBLY& assembly = fig2_assemblies[(int64_t) extension << 32 | scids << 16 | id];
+	FIG2_ASSEMBLY& assembly = fig2_assemblies[id.Key()];
 	if(assembly.received && assembly.toggle != toggle)
 		assembly = FIG2_ASSEMBLY();
 	assembly.toggle = toggle;
@@ -1542,93 +1648,7 @@ void FICDecoder::ProcessFIG2(const uint8_t *data, size_t len) {
 	label.ext_utf16 = assembly.utf16;
 	for(int i = 0; i <= assembly.count; i++)
 		label.ext.insert(label.ext.end(), assembly.segments[i].begin(), assembly.segments[i].end());
-	UpdateLabel(extension, id, scids, label);
-}
-
-// a complete FIG 2 label: the FIG 2 part of the label, its FIG 1 part (if any) kept
-void FICDecoder::UpdateLabel(int extension, uint16_t id, int scids, const FIC_LABEL& fig2_label) {
-	FIC_LABEL *label;
-	FIC_SERVICE *service = nullptr;
-	if(extension == 0) {
-		label = &ensemble.label;
-	} else {
-		service = &GetService(id);
-		label = extension == 1 ? &service->label : &service->comp_labels[scids];
-	}
-	if(label->ext == fig2_label.ext && label->ext_utf16 == fig2_label.ext_utf16)
-		return;
-	label->ext = fig2_label.ext;
-	label->ext_utf16 = fig2_label.ext_utf16;
-
-	std::string what = extension == 0 ? "EId " + StringTools::IntToHex(id, 4) + ": ensemble" :
-			"SId " + StringTools::IntToHex(id, 4) + (extension == 4 ? ", SCIdS " + std::to_string(scids) + ": service component" : ": programme service");
-	std::string label_str = ConvertLabelToUTF8(*label, nullptr);
-	fprintf(stderr, "FICDecoder: %s extended label '" "\x1B[32m" "%s" "\x1B[0m" "'\n", what.c_str(), label_str.c_str());
-	Log(what + " extended label '" + label_str + "'");
-
-	if(service)
-		UpdateService(*service);
-	else
-		UpdateEnsemble();
-}
-
-// the FIG 1 part of a label, its FIG 2 part (if any) kept
-static FIC_LABEL WithFIG1(const FIC_LABEL& current, const FIC_LABEL& fig1) {
-	FIC_LABEL label = current;
-	label.charset = fig1.charset;
-	memcpy(label.label, fig1.label, sizeof(label.label));
-	label.short_label_mask = fig1.short_label_mask;
-	return label;
-}
-
-void FICDecoder::ProcessFIG1_0(uint16_t eid, const FIC_LABEL& fig1_label) {
-	FIC_LABEL label = WithFIG1(ensemble.label, fig1_label);
-	if(ensemble.label != label) {
-		ensemble.label = label;
-
-		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = ShortLabelUTF8(label);
-		fprintf(stderr, "FICDecoder: EId 0x%04X: ensemble label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
-				eid, label_str.c_str(), short_label_str.c_str());
-		Log("EId " + StringTools::IntToHex(eid, 4) + ": ensemble label '" + label_str + "' ('" + short_label_str + "')");
-
-		UpdateEnsemble();
-	}
-}
-
-void FICDecoder::ProcessFIG1_1(uint16_t sid, const FIC_LABEL& fig1_label) {
-	FIC_SERVICE& service = GetService(sid);
-	FIC_LABEL label = WithFIG1(service.label, fig1_label);
-	if(service.label != label) {
-		service.label = label;
-
-		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = ShortLabelUTF8(label);
-		fprintf(stderr, "FICDecoder: SId 0x%04X: programme service label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
-				sid, label_str.c_str(), short_label_str.c_str());
-		Log("SId " + StringTools::IntToHex(sid, 4) + ": programme service label '" + label_str + "' ('" + short_label_str + "')");
-
-		UpdateService(service);
-	}
-}
-
-void FICDecoder::ProcessFIG1_4(uint16_t sid, int scids, const FIC_LABEL& fig1_label) {
-	// programme services only
-
-	FIC_SERVICE& service = GetService(sid);
-	FIC_LABEL& comp_label = service.comp_labels[scids];
-	FIC_LABEL label = WithFIG1(comp_label, fig1_label);
-	if(comp_label != label) {
-		comp_label = label;
-
-		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = ShortLabelUTF8(label);
-		fprintf(stderr, "FICDecoder: SId 0x%04X, SCIdS %2d: service component label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
-				sid, scids, label_str.c_str(), short_label_str.c_str());
-		Log("SId " + StringTools::IntToHex(sid, 4) + ", SCIdS " + std::to_string(scids) + ": service component label '" + label_str + "' ('" + short_label_str + "')");
-
-		UpdateService(service);
-	}
+	ApplyLabel(id, label, true);
 }
 
 FIC_SUBCHANNEL& FICDecoder::GetSubchannel(int subchid) {
@@ -1687,6 +1707,7 @@ void FICDecoder::UpdateListedService(const FIC_SERVICE& service, int scids, bool
 	ls.ecc = service.ecc;
 	ls.pri_comp_subchid = service.pri_comp_subchid;
 	ls.multi_comps = multi_comps;
+	ls.public_prominence = service.public_prominence;
 
 	if(scids == LISTED_SERVICE::scids_none) {	// primary component
 		ls.audio_service = service.audio_comps.at(service.pri_comp_subchid);

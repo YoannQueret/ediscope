@@ -35,8 +35,9 @@
 // Measures how often every FIG is repeated in the FIC, and checks it against the repetition rates
 // of ETSI TS 103 176 V2.6.1 clause 4 and table 1 (which builds on ETSI EN 300 401 V2.2.1 clause 6.1):
 //
-// - MCI (FIG 0/0, 0/1, 0/2, 0/3, 0/7, 0/14): all of it every 96 ms - FIG 0/0 strictly, in every
-//   96 ms period (EN 300 401 clause 6.4.1, no "one third" tolerance); FIG 0/8 and FIG 0/13: at
+// - MCI (FIG 0/0, 0/1, 0/2, 0/3, 0/7, 0/14): all of it every 96 ms - FIG 0/0 and 0/7 strictly, in
+//   every 96 ms period (EN 300 401 clauses 6.4.1, 6.4.2, TS 101 756 annex D.2.1, no "one third"
+//   tolerance), their positions and the completeness of the MCI checked too; FIG 0/8 and FIG 0/13: at
 //   least every 1 s (clause 4 only exempts FIG 0/8 for data components, but annex F's compliant
 //   example signals FIG 0/8 for every component at 1 s - followed here)
 // - SI (FIG 0/5, 0/9, 0/10, 0/17, 0/18, 0/20, 0/25, 1/x, 2/x): once per second
@@ -148,6 +149,8 @@ struct FIG_ANALYSIS_EVENT {
 	double max_gap_ms;			// longest interval, the silence up to the end of the window included
 	bool complete;				// its window is over (else still collecting)
 	bool fixed;					// not a burst (e.g. a reconfiguration): no repetitions nor intervals
+	bool finding;				// a finding (FIG 0/0 position, MCI completeness, ...): repetitions = occurrences
+	bool lasting;				// a finding that is a state (e.g. MCI incomplete): shown as its duration (span_ms)
 	FIGVerdict verdict;
 	std::string note;
 	double nominal_ms;			// nominal interval during the burst
@@ -221,7 +224,9 @@ private:
 		CheckKind kind;
 		double nominal_ms;			// periodic: nominal interval; burst: nominal interval during the burst
 		double burst_window_ms;		// burst: how long the burst shall last
-		bool strict;				// periodic: no "one third" tolerance (beyond the nominal: FAIL), no reconfiguration allowance
+		bool strict;				// periodic: no "one third" tolerance (beyond the nominal: FAIL)
+		bool no_allowance = false;	// periodic: no reconfiguration allowance (FIG 0/0)
+		bool evaluated = false;		// findings check: evaluated at least once (OK while no finding)
 		bool announcement = false;	// announcement continuation: expected for the whole announcement, never "no longer signalled"
 		std::map<uint64_t, Entity> entities;
 		int events;
@@ -254,6 +259,8 @@ private:
 		double after_window_last_ms = 0;
 		bool fixed = false;			// not a burst: its verdict is fixed_verdict (e.g. a reconfiguration)
 		FIGVerdict fixed_verdict = FIGVerdict::NONE;
+		bool finding = false;		// see FIG_ANALYSIS_EVENT
+		bool lasting = false;
 	};
 
 	// a multiplex reconfiguration being announced (FIG 0/0 change flags, EN 300 401 clause 6.5)
@@ -355,6 +362,19 @@ private:
 	std::map<std::pair<std::string, uint64_t>, Cluster> clusters;	// (FIG, entity) -> state
 	std::map<uint64_t, int> service_components;	// (P/D, SId) -> number of components (FIG 0/2)
 	Reconfiguration reconf;
+	int switches;				// reconfigurations so far
+	// MCI completeness and FIG 0/7 (doc/fig-analysis.md section 5.5)
+	std::map<uint64_t, std::vector<std::pair<int, int>>> service_refs;	// FIG 0/2 (P/D, SId) -> its components (TMId, SubChId or SCId)
+	std::map<int, int> packet_subchannels;	// FIG 0/3 SCId -> SubChId
+	int fig07_services;			// of the last FIG 0/7 of the current configuration (-1: none)
+	double fig07_ms;			// when
+	int fig07_count;			// its Count (-1: none)...
+	int fig07_switches;			// ...and the reconfigurations seen up to then
+	int64_t completeness_tf;	// transmission frame of the last completeness check
+	std::map<std::string, double> pending_since;	// finding key -> since when its condition holds
+	std::map<std::string, Event*> open_findings;	// finding key -> its event, while a series
+	size_t fig_in_fib;			// the FIG being analysed: its number in its FIB (from 0)
+	bool fib_starts_with_00;	// the FIB being analysed starts with FIG 0/0
 	int64_t last_switch_pos;	// frame position of the last reconfiguration (-1: none)
 	double first_switch_ms;		// time of the first reconfiguration (-1: none)
 	double last_switch_ms;		// time of the last reconfiguration (-1: none)
@@ -373,6 +393,11 @@ private:
 	void ReconfigurationWithdrawn();
 	void Reconfigure();
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
+	Event& Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting);
+	void PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding);
+	bool Alive(const std::string& check_id, uint64_t key) const;
+	void CheckPositions(const uint8_t *data, size_t len);
+	void CheckCompleteness();
 	void Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag);
 	Event& OpenEvent(const std::string& check_id, const std::string& entity, const std::string& event, double window_ms, double nominal_ms, bool already_running);
 	void AddToEvent(Event& event);

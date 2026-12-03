@@ -428,7 +428,9 @@ void EDIScopeQtFIGWindow::FillEvents(QTableWidget *table, const std::vector<FIG_
 				(full && !e.requirement.empty() ? " - " + QString::fromStdString(e.requirement) : QString());
 		// (not a burst, e.g. a reconfiguration: no repetitions nor intervals)
 		QString measured;
-		if(!e.fixed) {
+		if(e.finding) {
+			measured = e.lasting ? "during " + Interval(e.span_ms + 96) : QString("%1 time(s) in %2").arg(e.repetitions).arg(Interval(e.span_ms));
+		} else if(!e.fixed) {
 			measured = QString("%1 rep. in %2").arg(e.repetitions).arg(Interval(e.span_ms));
 			if(e.max_gap_ms > 0)
 				measured += "\nlongest " + Interval(e.max_gap_ms);
@@ -621,6 +623,7 @@ void EDIScopeQtFIGWindow::ShowStandards() {
 			"rates and their \"one third\" minimum (clause 4, table 1), databases and CEI (5), announcements (7)</td></tr>"
 			"<tr><td><b>ETSI TS&nbsp;101&nbsp;756 V2.5.1</b> (2025-06)</td><td>Registered tables; FIC coding rules (annex D)</td></tr>"
 			"<tr><td><b>ETSI TS&nbsp;102&nbsp;693 V1.1.2</b> (2009-11)</td><td>EDI: <i>deti</i> TAG item, frame counter (DLFC)</td></tr>"
+			"<tr><td><b>ETSI TS&nbsp;104&nbsp;089 V1.1.1</b> (2024-09)</td><td>Emergency warning system: FIG 0/15 repetition (clause 6.6)</td></tr>"
 			"<tr><td><b>ETS&nbsp;300&nbsp;799</b> (1997-09)</td><td>ETI: frame characterization (FCT, FP)</td></tr>"
 			"</table><br>"
 			"A repetition rate is read as the longest interval allowed between two occurrences of each entity (any window that long holds at "

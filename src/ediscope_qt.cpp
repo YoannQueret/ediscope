@@ -829,6 +829,11 @@ std::string EDIScopeQt::ServiceDetailCellText(const LISTED_SERVICE& service, int
 			std::map<uint32_t,int>::const_iterator ua_it = service.sid != LISTED_SERVICE::sid_none ?
 					known_data_service_ua_types.find((uint32_t) service.sid) : known_data_service_ua_types.end();
 			text = ua_it != known_data_service_ua_types.end() ? "(" + FICDecoder::ConvertUATypeToString(ua_it->second) + ")" : "(data service)";
+			// its label (FIG 1/5, FIG 2/5), if known, with the application it carries
+			std::map<uint32_t, FIC_LABEL>::const_iterator label_it = service.sid != LISTED_SERVICE::sid_none ?
+					known_data_service_labels.find((uint32_t) service.sid) : known_data_service_labels.end();
+			if(label_it != known_data_service_labels.end())
+				text = FICDecoder::ConvertLabelToUTF8(label_it->second, nullptr) + " " + text;
 			break;
 		}
 		text = FICDecoder::ConvertLabelToUTF8(service.label, nullptr);
@@ -1355,6 +1360,7 @@ void EDIScopeQt::StopEnsembleSource() {
 	margin_valid_since_ms = 0;
 	margin_last_ms = 0;
 	known_data_service_ua_types.clear();
+	known_data_service_labels.clear();
 	ensemble = FIC_ENSEMBLE();
 	panel_services->setProperty("waiting", false);
 	UpdateEnsembleDisplay();
@@ -2075,6 +2081,12 @@ QString EDIScopeQt::EnsembleInfoText(QString *ensemble_label) {
 	row("Audio services", QString::number(audio_services));
 	row("Data sub-channels", QString::number(data_rows));
 	row("CUs", QString("%1 / %2 used, %3 free").arg(used).arg(EDIScopeQtCUBar::total_cus).arg(used < EDIScopeQtCUBar::total_cus ? EDIScopeQtCUBar::total_cus - used : 0));
+	// the services designated as of public prominence (PP flag of FIG 0/2, EN 300 401 V2.2.1)
+	QStringList prominent;
+	for(const LISTED_SERVICE& service : services_model->Services())
+		if(service.public_prominence && service.IsPrimary())
+			prominent << QString::fromStdString(StringTools::SidToHex(service.sid) + " " + FICDecoder::ConvertLabelToUTF8(service.label, nullptr));
+	row("Public prominence (PP)", prominent.isEmpty() ? QString("none") : prominent.join(", "));
 
 	// --- sub-channels, with the services they carry ---
 	section("Sub-channels");
@@ -3171,6 +3183,14 @@ void EDIScopeQt::FICRemoveDataServiceSID(int subchid) {
 void EDIScopeQt::FICChangeDataServiceUAType(uint32_t sid, int ua_type) {
 	PostFromEngine([this, sid, ua_type]() {
 		known_data_service_ua_types[sid] = ua_type;
+		RebuildDataSubchannelRows();
+		services_model->RefreshAll();
+	});
+}
+
+void EDIScopeQt::FICChangeDataServiceLabel(uint32_t sid, const FIC_LABEL& label) {
+	PostFromEngine([this, sid, label]() {
+		known_data_service_labels[sid] = label;
 		RebuildDataSubchannelRows();
 		services_model->RefreshAll();
 	});

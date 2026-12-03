@@ -288,7 +288,8 @@ std::string EDIScopeQtLinksWindow::FormatMemberDetail(const FIC_LINKED_SERVICE& 
 		// IdLQ "11" doesn't distinguish DRM from AMSS - try both
 		for(FIC_FREQUENCY_INFO::RANGE range : {FIC_FREQUENCY_INFO::DRM, FIC_FREQUENCY_INFO::AMSS}) {
 			for(bool oe : {false, true}) {
-				std::map<int,FIC_FREQUENCY_INFO>::const_iterator it = freq_infos.find(FICDecoder::FrequencyInfoKey(oe, member.id, range));
+				// (the Id field of FIG 0/21: the 2 least significant bytes of the Service Identifier)
+				std::map<int,FIC_FREQUENCY_INFO>::const_iterator it = freq_infos.find(FICDecoder::FrequencyInfoKey(oe, member.id & 0xFFFF, range));
 				if(it != freq_infos.end())
 					return FormatFrequencies(it->second);
 			}
@@ -477,7 +478,7 @@ void EDIScopeQtLinksWindow::ShowDetailForSelection() {
 		const FIC_LINKED_SERVICE& member = set->members[i];
 		SetCell(members_view, (int) i, 0, FormatMemberType(member));
 		SetCell(members_view, (int) i, 1, FormatMemberId(member));
-		SetCell(members_view, (int) i, 2, FormatMemberDetail(member));
+		SetCell(members_view, (int) i, 2, FormatMemberDetail(member) + (member.low_preference ? "\nlow preference level (IdLP)" : ""));
 	}
 	members_view->resizeColumnsToContents();
 	members_view->resizeRowsToContents();

@@ -162,7 +162,11 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/6db",  "FIG 0/6",  "Long form, database definition",              "all information at least every 2 minutes", P, 120000);
 	AddCheck("0/6act", "FIG 0/6",  "Activation state of each linkage set",        "at least every 10 seconds", P, 10000);
 	AddCheck("0/6cei", "FIG 0/6",  "Short form, CEI",                             "once per second for 5 seconds", B, 1000, 5000);
-	AddCheck("0/7",    "FIG 0/7",  "MCI, configuration information",              "every 96 ms", P, 96);
+	// TS 101 756 annex D.2.1: FIG 0/7 follows FIG 0/0, "When there is a reconfiguration, these positions
+	// are maintained, but the FIG 0/7 alternately signals the Current and Next configurations in each
+	// transmission frame. These rules apply even when repetition rates are lowered" - strictly, with the
+	// reconfiguration allowance (the alternation)
+	AddCheck("0/7",    "FIG 0/7",  "MCI, configuration information",              "in every 96 ms period, strictly; current and next alternate during a reconfiguration (TS 101 756 annex D.2.1)", P, 96, 0, true);
 	// clause 4 asks for 96 ms here (only data components at 1 s), but the compliant example of
 	// annex F signals FIG 0/8 for every component at 1 s - the latter is followed
 	AddCheck("0/8p",   "FIG 0/8",  "MCI, per programme service component",        "at least every 1 s (annex F)", P, 1000);
@@ -187,6 +191,17 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/26e",  "FIG 0/26", "End of OE announcement",                      "10 times per second for 2 seconds", B, 100, 2000);
 	AddCheck("1",      "FIG 1/x",  "SI, labels (FIG 1/0, 1/1, 1/4, 1/5, 1/6)",    "once per second", P, 1000);
 	AddCheck("2",      "FIG 2/x",  "SI, extended labels",                         "once per second", P, 1000);
+	// TS 104 089 V1.1.1 clause 6.6.1: "The nominal repetition rate of FIG 0/15 is all information once per
+	// second" - heartbeat, trigger, sustain or end alike
+	AddCheck("0/15",   "FIG 0/15", "EWS information",                             "all information once per second (TS 104 089 clause 6.6.1)", P, 1000);
+	// findings: each a non-compliance of its own, listed as events (doc/fig-analysis.md section 5.5)
+	AddCheck("0/0pos", "FIG 0/0",  "Position in the FIC",                         "first FIG of the first FIB of every transmission frame (EN 300 401 clause 6.4.1)", B, 0);
+	AddCheck("0/7pos", "FIG 0/7",  "Position in the FIC",                         "second FIG, in the FIB of FIG 0/0 (EN 300 401 clause 6.4.2)", B, 0);
+	AddCheck("0/7cnt", "FIG 0/7",  "Reconfiguration counter (Count)",             "one more at each reconfiguration, unchanged otherwise (EN 300 401 clause 6.4.2)", B, 0);
+	AddCheck("mcisvc", "FIG 0/7",  "MCI completeness, services",                  "FIG 0/7 Services = the services signalled by FIG 0/2 (EN 300 401 clause 6.4.2)", B, 0);
+	AddCheck("mciref", "FIG 0/2",  "MCI completeness, components",                "every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) of FIG 0/2 signalled (EN 300 401 clauses 6.2.1, 6.3.2)", B, 0);
+	AddCheck("mcifec", "FIG 0/14", "MCI completeness, packet mode sub-channels",  "FIG 0/14 for every sub-channel carrying packet mode components (EN 300 401 clause 6.2.2)", B, 0);
+	checks["0/0"].no_allowance = true;
 	// "for the duration of the announcement" (EN 300 401 clause 8.1.6.2): an announcement in progress
 	// without its continuation is a fault however long it lasts, not a signalling that stopped
 	checks["0/19c"].announcement = true;
@@ -227,6 +242,18 @@ void FIGAnalyzer::Reset() {
 	missing.clear();
 	missing_pruned_until_ms = 0;
 	reconf = Reconfiguration();
+	switches = 0;
+	service_refs.clear();
+	packet_subchannels.clear();
+	fig07_services = -1;
+	fig07_ms = 0;
+	fig07_count = -1;
+	fig07_switches = 0;
+	completeness_tf = -1;
+	pending_since.clear();
+	open_findings.clear();
+	fig_in_fib = 0;
+	fib_starts_with_00 = false;
 	last_switch_pos = -1;
 	first_switch_ms = -1;
 	last_switch_ms = -1;
@@ -656,6 +683,12 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	// window isn't counted in it
 	CloseExpiredEvents();
 
+	// the completeness of the MCI, once per transmission frame - at its first frame, the previous
+	// transmission frame being complete
+	if(frames > 1 && tf != completeness_tf)
+		CheckCompleteness();
+	completeness_tf = tf;
+
 	size_t fib_count = len / 32;
 	for(fib_in_frame = 0; fib_in_frame < fib_count; fib_in_frame++)
 		ProcessFIB(data + fib_in_frame * 32);
@@ -683,7 +716,9 @@ void FIGAnalyzer::ProcessFIB(const uint8_t *fib) {
 		return;
 	}
 
-	for(size_t offset = 0; offset < 30 && fib[offset] != 0xFF;) {
+	fib_starts_with_00 = false;
+	fig_in_fib = 0;
+	for(size_t offset = 0; offset < 30 && fib[offset] != 0xFF; fig_in_fib++) {
 		int type = fib[offset] >> 5;
 		size_t len = fib[offset] & 0x1F;
 		fig_raw = fib + offset;
@@ -698,6 +733,11 @@ void FIGAnalyzer::ProcessFIB(const uint8_t *fib) {
 
 		fig_raw_len = 1 + len;
 		fig_bytes += 1 + len;
+		if(type == 0 && len >= 1) {
+			if(fig_in_fib == 0 && (fib[offset] & 0x1F) == 0)
+				fib_starts_with_00 = true;
+			CheckPositions(fib + offset, len);
+		}
 		ProcessFIG(type, fib + offset, len);
 		offset += len;
 	}
@@ -889,6 +929,10 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			Announcement("0/19", Key(0, cid), "Cluster " + Hex(cid, 2), asw, new_flag);
 		}
 		return;
+	case 15:
+		// EWS: any FIG 0/15 (heartbeat, trigger, sustain, end; C/N and OE have their own meaning)
+		Occurrence("0/15", 0, "EWS signalling");
+		return;
 	case 26:
 		// one entity per OE cluster and target service (an announcement can be signalled for
 		// several other ensembles at once, each with its own target)
@@ -980,10 +1024,22 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = sid_len + 1 + number_of_comps * 2;
 			if(!fits(offset, field_len))
 				break;
+			// the components: TMId, then the SubChId (stream mode) or the SCId (packet mode)
+			std::vector<std::pair<int, int>> refs;
+			for(int c = 0; c < number_of_comps; c++) {
+				const uint8_t *comp = data + offset + sid_len + 1 + 2 * c;
+				int tmid = comp[0] >> 6;
+				if(tmid == 0 || tmid == 1)
+					refs.emplace_back(tmid, comp[1] >> 2);
+				else if(tmid == 3)
+					refs.emplace_back(tmid, (comp[0] & 0x3F) << 6 | comp[1] >> 2);
+			}
 			offset += field_len;
 			MCI(cn, "0/2", Key(pd, sid), sid_name(sid));
-			if(!cn)
+			if(!cn) {
 				service_components[Key(pd, sid)] = number_of_comps;
+				service_refs[Key(pd, sid)] = refs;
+			}
 		}
 		break;
 	case 3:
@@ -994,6 +1050,8 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = data[offset + 1] & 0x01 ? 7 : 5;	// with CAOrg
 			if(!fits(offset, field_len))
 				break;
+			if(!cn)
+				packet_subchannels[scid] = data[offset + 3] >> 2;
 			offset += field_len;
 			MCI(cn, "0/3", Key(0, scid), "SCId " + std::to_string(scid));
 		}
@@ -1021,8 +1079,26 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		}
 		break;
 	case 7:
-		if(fits(0, 2))
+		if(fits(0, 2)) {
 			Occurrence("0/7", 0, "Ensemble");
+			// Services (MCI completeness, see CheckCompleteness) and Count: "this modulo-1 024 binary counter
+			// increments by one for every multiplex reconfiguration" (EN 300 401 clause 6.4.2)
+			int count = (data[0] & 0x03) << 8 | data[1];
+			fig07_services = data[0] >> 2;
+			fig07_ms = now_ms;
+			if(fig07_count >= 0) {
+				checks["0/7cnt"].evaluated = true;
+				int reconfigurations = switches - fig07_switches;
+				int expected = (fig07_count + reconfigurations) % 1024;
+				if(count != expected)
+					Finding("0/7cnt", "Ensemble", reconfigurations == 0 ? "Count changed without a reconfiguration" :
+							count == fig07_count ? "Count not incremented at the reconfiguration" : "Count not incremented by one at the reconfiguration",
+							"Count " + std::to_string(fig07_count) + " → " + std::to_string(count) + " (expected " + std::to_string(expected) + ") after " +
+							std::to_string(reconfigurations) + " reconfiguration(s)", false);
+			}
+			fig07_count = count;
+			fig07_switches = switches;
+		}
 		break;
 	case 8:
 		for(size_t offset = 0; offset < len;) {
@@ -1548,6 +1624,7 @@ void FIGAnalyzer::Reconfigure() {
 		event.note += (event.note.empty() ? "" : "; ") + note;
 	reconf_event = &event;
 
+	switches++;
 	last_switch_pos = reconf.switch_pos;
 	if(first_switch_ms < 0)
 		first_switch_ms = now_ms;
@@ -1602,6 +1679,12 @@ void FIGAnalyzer::TrimEvents(const std::string& check_id) {
 void FIGAnalyzer::ForgetEvent(const Event *event) {
 	if(reconf_event == event)
 		reconf_event = nullptr;
+	for(std::map<std::string, Event*>::iterator it = open_findings.begin(); it != open_findings.end();) {
+		if(it->second == event)
+			it = open_findings.erase(it);
+		else
+			++it;
+	}
 	for(std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.begin(); it != open_cei.end();) {
 		if(it->second == event)
 			it = open_cei.erase(it);
@@ -1666,6 +1749,143 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 		open_cei[event_key] = event;
 	}
 	AddToEvent(*event);
+}
+
+// A non-compliance found (doc/fig-analysis.md section 5.5): an event, Not compliant. The same finding
+// (check, entity, what) within 10 s of the previous one continues its series: one more occurrence (a
+// lasting one: one more transmission frame, its detail updated).
+FIGAnalyzer::Event& FIGAnalyzer::Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting) {
+	checks[check_id].evaluated = true;
+	std::string key = check_id + "|" + entity + "|" + what;
+	std::map<std::string, Event*>::iterator it = open_findings.find(key);
+	if(it != open_findings.end() && now_ms - it->second->gaps.last_ms <= ANOMALY_SERIES_MS) {
+		AddToEvent(*it->second);
+		if(lasting)
+			it->second->note = detail;
+		return *it->second;
+	}
+	Event& event = OpenEvent(check_id, entity, what, 0, 0, false);
+	event.fixed = true;
+	event.fixed_verdict = FIGVerdict::FAIL;
+	event.finding = true;
+	event.lasting = lasting;
+	event.note = detail;
+	AddToEvent(event);
+	open_findings[key] = &event;
+	return event;
+}
+
+// a lasting finding (MCI completeness): only once its condition has held for 1056 ms in a row - the
+// time for the MCI to come round even at a third of its rate, and more (doc section 5.5)
+void FIGAnalyzer::PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding) {
+	std::string key = check_id + "|" + entity + "|" + what;
+	holding.insert(key);
+	std::map<std::string, double>::iterator it = pending_since.find(key);
+	if(it == pending_since.end())
+		it = pending_since.emplace(key, now_ms).first;
+	if(now_ms - it->second >= OKLimit(1000))
+		Finding(check_id, entity, what, detail, true);
+}
+
+// an entity of the current configuration still signalled: seen, not removed or deleted, not "no longer
+// signalled"
+bool FIGAnalyzer::Alive(const std::string& check_id, uint64_t key) const {
+	std::map<std::string, Check>::const_iterator it = checks.find(check_id);
+	if(it == checks.end())
+		return false;
+	std::map<uint64_t, Entity>::const_iterator eit = it->second.entities.find(key);
+	if(eit == it->second.entities.end())
+		return false;
+	const Entity& entity = eit->second;
+	return entity.gaps.count && entity.removal == Removal::NONE && now_ms - entity.gaps.last_ms <= NoLongerSignalledLimit(it->second.nominal_ms);
+}
+
+// "The FIG 0/0 shall be the first FIG in the FIB", "the first FIB (of the three) associated with the
+// first CIF (of the four) in the transmission frame" (EN 300 401 clause 6.4.1) - the CIF count being the
+// FIG 0/0's own; "The FIG 0/7 shall be transmitted in the same FIB as the FIG 0/0 and shall be the
+// second FIG in the FIB" (clause 6.4.2) - whatever their C/N flag
+void FIGAnalyzer::CheckPositions(const uint8_t *data, size_t len) {
+	int ext = data[0] & 0x1F;
+	std::string where = "FIG " + std::to_string(fig_in_fib + 1) + " of FIB " + std::to_string(fib_in_frame) + " of " + IndexText(frame_index, frame_modulus, frame_pos);
+	if(ext == 0 && len >= 5) {
+		int cif_high = data[3] & 0x1F;
+		int cif_low = data[4];
+		if(cif_high >= 20 || cif_low >= 250)
+			return;
+		int cif = cif_high * 250 + cif_low;
+		checks["0/0pos"].evaluated = true;
+		if(fib_in_frame != 0 || fig_in_fib != 0 || cif % FRAMES_PER_TF != 0)
+			Finding("0/0pos", "Ensemble", "FIG 0/0 out of its position", where + ", CIF count " + std::to_string(cif) +
+					" (modulo 4: " + std::to_string(cif % FRAMES_PER_TF) + ") - expected: the first FIG of FIB 0, CIF count modulo 4 = 0", false);
+	} else if(ext == 7) {
+		checks["0/7pos"].evaluated = true;
+		if(fib_in_frame != 0 || fig_in_fib != 1 || !fib_starts_with_00)
+			Finding("0/7pos", "Ensemble", "FIG 0/7 out of its position", where + (fib_starts_with_00 ? "" : ", in a FIB not starting with FIG 0/0") +
+					" - expected: the second FIG, right after FIG 0/0", false);
+	}
+}
+
+// The completeness of the MCI of the current configuration (doc section 5.5): the number of services
+// of FIG 0/7 against the services of FIG 0/2 ("A receiver can use the Services field to determine if
+// the complete MCI has been received", EN 300 401 clause 6.4.2), the sub-channels (FIG 0/1) and packet
+// mode components (FIG 0/3) FIG 0/2 refers to, and FIG 0/14 for the packet mode sub-channels. Not
+// judged in the first 1056 ms of the analysis or after a reconfiguration, nor with missing data within
+// that time; each finding only once its condition has held for 1056 ms (PendingFinding).
+void FIGAnalyzer::CheckCompleteness() {
+	const double grace_ms = OKLimit(1000);
+	std::set<std::string> holding;
+	bool judge = now_ms >= grace_ms && (last_switch_ms < 0 || now_ms - last_switch_ms >= grace_ms) &&
+			!MissingBetween(std::max(0.0, now_ms - grace_ms), now_ms);
+	if(judge) {
+		// the services
+		if(fig07_services >= 0 && now_ms - fig07_ms <= grace_ms) {
+			int services = 0;
+			for(const std::pair<const uint64_t, Entity>& kv : checks["0/2"].entities)
+				if(Alive("0/2", kv.first))
+					services++;
+			checks["mcisvc"].evaluated = true;
+			if(services != fig07_services)
+				PendingFinding("mcisvc", "Ensemble", "MCI incomplete: services", "FIG 0/7 announces " + std::to_string(fig07_services) +
+						" service(s), FIG 0/2 signals " + std::to_string(services), holding);
+		}
+
+		// the components of each service still signalled
+		for(const std::pair<const uint64_t, std::vector<std::pair<int, int>>>& kv : service_refs) {
+			if(!Alive("0/2", kv.first))
+				continue;
+			const std::string& service = checks["0/2"].entities[kv.first].name;
+			for(const std::pair<int, int>& ref : kv.second) {
+				checks["mciref"].evaluated = true;
+				if(ref.first == 0 || ref.first == 1) {
+					if(!Alive("0/1", Key(0, ref.second)))
+						PendingFinding("mciref", "SubChId " + std::to_string(ref.second), "Sub-channel not signalled (FIG 0/1)",
+								"referred to by FIG 0/2 of " + service + " (stream mode component)", holding);
+					continue;
+				}
+				if(!Alive("0/3", Key(0, ref.second))) {
+					PendingFinding("mciref", "SCId " + std::to_string(ref.second), "Packet mode component not signalled (FIG 0/3)",
+							"referred to by FIG 0/2 of " + service, holding);
+					continue;
+				}
+				std::map<int, int>::const_iterator subch = packet_subchannels.find(ref.second);
+				if(subch == packet_subchannels.end())
+					continue;
+				if(!Alive("0/1", Key(0, subch->second)))
+					PendingFinding("mciref", "SubChId " + std::to_string(subch->second), "Sub-channel not signalled (FIG 0/1)",
+							"carrying SCId " + std::to_string(ref.second) + " (FIG 0/3) of " + service, holding);
+				checks["mcifec"].evaluated = true;
+				if(!Alive("0/14", Key(0, subch->second)))
+					PendingFinding("mcifec", "SubChId " + std::to_string(subch->second), "FEC scheme not signalled (FIG 0/14)",
+							"packet mode sub-channel, carrying SCId " + std::to_string(ref.second) + " of " + service, holding);
+			}
+		}
+	}
+	for(std::map<std::string, double>::iterator it = pending_since.begin(); it != pending_since.end();) {
+		if(holding.count(it->first))
+			++it;
+		else
+			it = pending_since.erase(it);
+	}
 }
 
 void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag) {
@@ -1809,10 +2029,10 @@ double FIGAnalyzer::NoLongerSignalledLimit(double nominal_ms) {
 // An interval as it counts for the verdict: while a reconfiguration is being prepared, EN 300 401
 // clause 6.1 lets the current configuration be signalled only once over two 96 ms periods (the
 // other one carrying the next configuration) - an MCI interval of 2 transmission frames is then OK.
-// Not for FIG 0/0 (strict): its position is maintained during a reconfiguration (TS 101 756 annex
-// D.2.1), it has no next configuration to alternate with.
+// Not for FIG 0/0: its position is maintained during a reconfiguration (TS 101 756 annex D.2.1), it has
+// no next configuration to alternate with.
 double FIGAnalyzer::VerdictGap(double gap_ms, double from_ms, const Check& check) const {
-	if(!check.strict && check.nominal_ms == TF_MS && gap_ms <= 2 * TF_MS && next_config_tf >= 0 && next_config_tf * TF_MS >= from_ms)
+	if(!check.no_allowance && check.nominal_ms == TF_MS && gap_ms <= 2 * TF_MS && next_config_tf >= 0 && next_config_tf * TF_MS >= from_ms)
 		return std::min(gap_ms, TF_MS);
 	return gap_ms;
 }
@@ -2057,15 +2277,24 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 				FIGVerdict v = EventVerdict(event);
 				c.histogram.Merge(event.histogram);
 				Worst(c.verdict, v);
-				// last 60 s: the events open or whose window ended in the last 60 s
-				if(!event.complete || event.t0_ms + event.window_ms >= now_ms - LAST_MS)
+				// last 60 s: the events open or whose window ended in the last 60 s (a finding: its last
+				// occurrence in the last 60 s)
+				if(!event.complete || event.t0_ms + event.window_ms >= now_ms - LAST_MS || (event.finding && event.gaps.last_ms >= now_ms - LAST_MS))
 					Worst(c.verdict_60s, v);
 				c.worst_gap_ms = std::max(c.worst_gap_ms, EventMaxGap(event));
 			}
 		}
 
+		// a findings check evaluated without any finding (in the last 60 s): OK
+		if(check.evaluated) {
+			if(c.verdict == FIGVerdict::NONE)
+				c.verdict = FIGVerdict::OK;
+			if(c.verdict_60s == FIGVerdict::NONE)
+				c.verdict_60s = FIGVerdict::OK;
+		}
+
 		// only checks that have seen something are of interest
-		if(c.entities.empty() && c.events == 0)
+		if(c.entities.empty() && c.events == 0 && !check.evaluated)
 			continue;
 
 		if(kv.first != "1" && kv.first != "2") {
@@ -2123,6 +2352,8 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		e.max_gap_ms = it->judged ? EventMaxGap(*it) : it->gaps.max_gap_ms;
 		e.complete = it->complete;
 		e.fixed = it->fixed;
+		e.finding = it->finding;
+		e.lasting = it->lasting;
 		e.verdict = EventVerdict(*it);
 		e.note = it->note;
 		if(it->after_window)

@@ -282,6 +282,7 @@ private:
 	std::map<int, FIC_SUBCHANNEL> known_subchannels;	// every sub-channel in the ensemble, audio or data - for accurate CU bar occupancy
 	std::map<int, uint32_t> known_data_service_sids;	// SubChId -> SId, for data sub-channels whose service identity is known
 	std::map<uint32_t, int> known_data_service_ua_types;	// SId -> UAtype (FIG 0/13, P/D=1), for data services whose carried application is known
+	std::map<uint32_t, FIC_LABEL> known_data_service_labels;	// SId -> data service label (FIG 1/5, FIG 2/5)
 	bool edi_timing_valid;
 
 	// SPI - decoded independently of its window being open (the services table's S/P columns use it too)
@@ -449,6 +450,7 @@ private:
 	void FICChangeDataServiceSID(int subchid, uint32_t sid) override;
 	void FICRemoveDataServiceSID(int subchid) override;
 	void FICChangeDataServiceUAType(uint32_t sid, int ua_type) override;
+	void FICChangeDataServiceLabel(uint32_t sid, const FIC_LABEL& label) override;
 	void FICChangeSPIService(int subchid, int address, bool fec) override;
 	void FICRemoveSPIService(int subchid) override;
 	void FICChangeServiceLinking(int key, const FIC_SERVICE_LINKING_SET& set) override;

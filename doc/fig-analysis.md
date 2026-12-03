@@ -16,14 +16,16 @@ The code is in `src/fig_analyzer.cpp` / `.h` (the analysis) and `src/ediscope_qt
 | ETSI EN 300 401 V2.2.1 (2026-06), clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
 | ETSI EN 300 401 V2.2.1, clauses 6.1, 6.4.1, 6.5 | MCI signalled in every 96 ms period, FIG 0/0 (fixed position, change flags), multiplex reconfiguration |
 | ETSI EN 300 401 V2.2.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI), announcement continuation |
-| ETSI TS 101 756 V2.5.1 (2025-06), annex D | FIC coding rules (FIG 0/0 and 0/7 positions maintained during a reconfiguration) |
+| ETSI TS 101 756 V2.5.1 (2025-06), annex D | FIC coding rules (FIG 0/0 and 0/7 positions maintained during a reconfiguration, FIG 0/14 for all packet mode sub-channels) |
+| ETSI TS 104 089 V1.1.1 (2024-09), clause 6.6 | FIG 0/15 (emergency warning system): all information once per second |
 | ETSI TS 102 693 V1.1.2 (2009-11), ETS 300 799 (1997-09) | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
 
 The window lists them with their versions (ⓘ button, section 8).
 
 TS 103 176 clause 4 states the rule behind all verdicts: the nominal rates should be met, and
 "the actual repetition rates (...) shall not fall below one third of the nominal rates". FIG 0/0
-is the exception: EN 300 401 clause 6.4.1 requires it "in any 96 ms period" (section 9.5).
+and FIG 0/7 are the exception: they are required in every 96 ms period, whatever the load of the
+FIC (EN 300 401 clause 6.4.1, TS 101 756 annex D.2.1; section 9.5).
 
 
 ## 2. What is analysed
@@ -123,7 +125,7 @@ frame `T = ⌊CIF count / 4⌋`, aligned on the CIF count (CIF count mod 4 = 0 s
 frame). The alignment comes from the frame index (DLFC, or FCT and FP: their moduli are multiples
 of 4); with FCT alone (modulus 250, not a multiple of 4), from the CIF count of FIG 0/0. On every
 stream checked, FIG 0/0 is in the first FIB of the frame with CIF count mod 4 = 0, i.e. at the
-start of the transmission frame, as EN 300 401 clause 6.4.1 requires. Intervals are whole numbers of
+start of the transmission frame, as EN 300 401 clause 6.4.1 requires (checked, 5.5). Intervals are whole numbers of
 transmission frames, i.e. multiples of 96 ms. The position of a FIG among the 12 FIBs of its
 transmission frame is not taken into account (nor shown): a FIG sent in every transmission frame is
 never judged late, whatever its position within it.
@@ -210,7 +212,7 @@ once.
 | MCI, per sub-channel | 0/1 | SubChId | 96 ms (per transmission frame) | every 96 ms |
 | MCI, per service | 0/2 | P/D + SId | 96 ms (per transmission frame) | every 96 ms |
 | MCI, per packet mode component | 0/3 | SCId | 96 ms (per transmission frame) | every 96 ms |
-| MCI, configuration information | 0/7 | the ensemble | 96 ms (per transmission frame) | every 96 ms |
+| MCI, configuration information | 0/7 | the ensemble | 96 ms (per transmission frame), strictly | in every 96 ms period; current and next alternate during a reconfiguration (TS 101 756 annex D.2.1, see 9.5) |
 | MCI, FEC per packet mode sub-channel | 0/14 | SubChId | 96 ms (per transmission frame) | every 96 ms |
 | MCI, per programme service component | 0/8 (P/D = 0) | SId + SCIdS | 1 s | at least every 1 s (see 9.2) |
 | MCI, per data service component | 0/8 (P/D = 1) | SId + SCIdS | 1 s | at least every 1 s |
@@ -229,6 +231,7 @@ once.
 | Frequency information database | 0/21 | OE + Id + R&M | 2 min | all information at least every 2 minutes |
 | OE services database | 0/24 | OE + P/D + SId | 2 min | all information at least every 2 minutes |
 | Announcement continuation | 0/19 / 0/26 | the cluster (0/26: OE cluster + target SId) | 1 s | once per second |
+| EWS information | 0/15 | the ensemble's EWS signalling (any FIG 0/15) | 1 s | all information once per second (TS 104 089 clause 6.6.1) |
 
 Notes:
 
@@ -367,6 +370,46 @@ It is judged 1 s after the switch. An announcement withdrawn before its CIF (cha
 compliant.
 
 
+### 5.5 Positions, reconfiguration counter, completeness of the MCI
+
+These requirements aren't repetition rates: each failure is a **finding**, an event Not compliant
+(check of its own, Events tab). The same finding (check, entity, what) within 10 s of the previous
+one continues its series: the event counts its occurrences ("N time(s) in" its span), or, for a
+lasting condition, shows how long it lasted ("during"). Such a check that has been evaluated
+without any finding is OK - it is listed as soon as it has something to evaluate.
+
+| Check | FIG | Requirement |
+|---|---|---|
+| Position in the FIC | 0/0 | "The FIG 0/0 shall be the first FIG in the FIB", "the first FIB (of the three) associated with the first CIF (of the four) in the transmission frame" (EN 300 401 clause 6.4.1) |
+| Position in the FIC | 0/7 | "The FIG 0/7 shall be transmitted in the same FIB as the FIG 0/0 and shall be the second FIG in the FIB" (clause 6.4.2) |
+| Reconfiguration counter (Count) | 0/7 | "this modulo-1 024 binary counter increments by one for every multiplex reconfiguration" (clause 6.4.2) |
+| MCI completeness, services | 0/7 | Services: "the total number of services in the configuration" - "A receiver can use the Services field to determine if the complete MCI has been received" (clause 6.4.2) |
+| MCI completeness, components | 0/2 | every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) a FIG 0/2 refers to is signalled (clauses 6.2.1, 6.3.1, 6.3.2) |
+| MCI completeness, packet mode sub-channels | 0/14 | "Multiplexes shall signal FIG 0/14 for all sub-channels carrying packet mode service components" (clause 6.2.2); TS 101 756 annex D.2.1 |
+
+- **Positions:** every FIG 0/0 and FIG 0/7 is checked, whatever its C/N flag (FIG 0/7 alternates
+  current and next configuration at its position during a reconfiguration). The transmission frame
+  of a FIG 0/0 is told by its own CIF count (modulo 4 = 0: the first CIF of the transmission frame),
+  the FIB by its number in its frame, the FIG by its number in its FIB. The detail of the event
+  gives where the FIG was found.
+- **Count:** compared from one FIG 0/7 of the current configuration to the next: it has to be the
+  previous Count plus the number of reconfigurations seen in between (5.4), modulo 1024 - unchanged
+  without a reconfiguration, one more at each. After a finding, the new Count is the reference.
+- **Completeness** is judged on the current configuration, once per transmission frame, from the
+  entities still signalled (seen, not "no longer signalled", not removed by a reconfiguration,
+  7.3):
+  - the number of services of the last FIG 0/7 (of the last 1056 ms) against the services of FIG
+    0/2 (16-bit and 32-bit SIds together);
+  - for each service of FIG 0/2, each of its components: the sub-channel of a stream mode
+    component (TMId 00, 01) has its FIG 0/1; a packet mode component (TMId 11) has its FIG 0/3, and
+    the sub-channel FIG 0/3 gives for it has its FIG 0/1 and its FIG 0/14.
+
+  A condition only becomes a finding once it has held for 1056 ms in a row (the MCI comes round
+  within 288 ms even at a third of its rate). Nothing is judged in the first 1056 ms of the
+  analysis, in the 1056 ms after a reconfiguration, or with missing data (3.3) in the last 1056 ms.
+  An entity merely slow is judged by its own periodic check; completeness finds those never sent,
+  or no longer.
+
 ## 6. Bursts
 
 | Burst | FIG | Nominal | Window |
@@ -440,11 +483,12 @@ An entity's interval is the number of transmission frames between two occurrence
 | Degraded | interval ≤ `3 × N` rounded up to whole transmission frames |
 | Not compliant | beyond |
 
-FIG 0/0 is judged strictly (9.5): beyond its nominal interval, it is Not compliant directly.
+FIG 0/0 and FIG 0/7 are judged strictly (9.5): beyond their nominal interval, they are Not
+compliant directly.
 
 | Nominal | OK up to | Degraded up to |
 |---|---|---|
-| 96 ms | 96 ms: present in every transmission frame | 288 ms: at most 2 transmission frames without it (FIG 0/0: none) |
+| 96 ms | 96 ms: present in every transmission frame | 288 ms: at most 2 transmission frames without it (FIG 0/0, FIG 0/7: none) |
 | 1 s | 1056 ms (11 transmission frames) | 3072 ms (32 transmission frames) |
 | 10 s | 10.08 s (105 transmission frames) | 30.048 s (313 transmission frames) |
 | 2 min | 120 s (1250 transmission frames) | 360 s (3750 transmission frames) |
@@ -460,9 +504,10 @@ FIG 0/0 is judged strictly (9.5): beyond its nominal interval, it is Not complia
   signalled only once over two 96 ms periods while the next configuration is being signalled. While
   MCI with C/N = 1 is seen (FIG 0/1, 0/2, 0/3, 0/4, 0/7, 0/8, 0/13 or 0/14 with C/N = 1, since the
   previous occurrence of the entity), an MCI interval of 2 transmission frames is OK. The interval
-  itself is shown as measured (192 ms); only the verdict takes the allowance into account. Not for
-  FIG 0/0: it has no next configuration to alternate with, and its position "is maintained" during
-  a reconfiguration (TS 101 756 annex D.2.1).
+  itself is shown as measured (192 ms); only the verdict takes the allowance into account. It
+  applies to FIG 0/7 too, strict as it is: its current and next configuration alternate "in each
+  transmission frame" (TS 101 756 annex D.2.1). Not for FIG 0/0: it has no next configuration to
+  alternate with, and its position "is maintained" during a reconfiguration.
 - The limits of the bursts (6) are rounded the same way: "10 times per second" is OK up to 192 ms
   (2 transmission frames: a FIG sent exactly every 100 ms is now and then 2 transmission frames
   apart), Degraded up to 384 ms; the number of repetitions still has to reach the nominal one (50
@@ -534,8 +579,9 @@ as much room as the main window); afterwards it keeps the size and position it i
 - **FIGs:** every FIG seen, whatever its content: count, rate, bytes, longest interval, verdicts of
   its checks (since start, last 60 s); FIG 1/n and 2/n rows show the verdicts of their own entities
   only (e.g. FIG 1/1 those of the service labels).
-- **Events:** every burst, most recent first, every entity signalled again (7.3) and every
-  reconfiguration (5.4). Each event on two lines, in four columns: time and FIG; the event, and its
+- **Events:** every burst, most recent first, every entity signalled again (7.3), every
+  reconfiguration (5.4) and every finding (5.5: its occurrences, or how long it lasted, in the third
+  column). Each event on two lines, in four columns: time and FIG; the event, and its
   entity with the requirement; the repetitions over the span and the longest interval (empty for a
   reconfiguration); the verdict. Its note, if any, on a line of its own underneath, over the whole
   width. One background per event, alternating from one event to the next. A burst requirement's
@@ -596,15 +642,19 @@ TR 101 496-2 ("at regular intervals (i.e. at the recommended data repetition rat
 entities seen - an entity never sent is invisible (section 10), and the bursts, periods tied to an
 event, are judged as events (section 6).
 
-### 9.5 FIG 0/0, strictly
+### 9.5 FIG 0/0 and FIG 0/7, strictly
 
 EN 300 401 clause 6.4.1: "In any 96 ms period, the FIG 0/0 shall be transmitted in a fixed time
-position" - no "normally", no exception; TS 101 756 annex D.2.1: "When there is a reconfiguration,
-these positions are maintained (...) These rules apply even when repetition rates are lowered due
-to a larger number of service components". FIG 0/0 is therefore judged without the "one third"
-tolerance of TS 103 176 clause 4 and without the reconfiguration allowance (7.2): a transmission
-frame without FIG 0/0 is Not compliant. Its position within the transmission frame isn't checked
-(section 10).
+position" - no "normally", no exception; clause 6.4.2: "The FIG 0/7 shall be transmitted in the
+same FIB as the FIG 0/0"; TS 101 756 annex D.2.1: "the FIC is formed with the FIG 0/0 at the
+beginning of FIB 0 of the transmission frame (...) The FIG 0/7 shall follow. When there is a
+reconfiguration, these positions are maintained, but the FIG 0/7 alternately signals the Current
+and Next configurations in each transmission frame. These rules apply even when repetition rates
+are lowered due to a larger number of service components". FIG 0/0 and FIG 0/7 are therefore
+judged without the "one third" tolerance of TS 103 176 clause 4: a transmission frame without
+them is Not compliant - during a reconfiguration, for FIG 0/7, two transmission frames without the
+current configuration's (its alternation with the next one, 7.2). Their position is checked too
+(5.5).
 
 
 ## 10. Not covered
@@ -617,18 +667,16 @@ frame without FIG 0/0 is Not compliant. Its position within the transmission fra
 - The completeness of database continuations (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
-- The completeness of the MCI: an entity never sent is invisible. The number of services of FIG
-  0/7, meant for that ("A receiver can use the Services field to determine if the complete MCI has
-  been received", EN 300 401 clause 6.4.2), isn't compared with the services of FIG 0/2, nor the
-  sub-channels and packet mode components referred to by FIG 0/2 with those of FIG 0/1, 0/3 and
-  0/14.
-- The position of FIG 0/0 (the first FIG of the first FIB of the transmission frame) and of FIG
-  0/7 (the second FIG, in the same FIB), EN 300 401 clauses 6.4.1 and 6.4.2; the Count field of
-  FIG 0/7 (one more per reconfiguration).
+- The completeness of the MCI beyond 5.5: the service components (FIG 0/8) and user applications
+  (FIG 0/13) a configuration should have can't be told from the other FIGs; the next
+  configuration's FIG 0/7 (its Services and Count) isn't checked.
 - "The complete database entry for each key should generally be transmitted within 10 seconds"
   (EN 300 401 clause 8.1, TS 103 176 clause 5): a period from the start of database to its last
   continuation, not measured.
 - FIG 0/8 and FIG 0/13 of a same component "in the FIBs corresponding to the same CIF" (EN 300 401
   clause 6.1).
-- FIG 0/15 (emergency warning, EN 300 401 V2.2.1 clause 8.1.7): its rates are in another
-  specification (TS 104 089); listed in the FIGs tab without a requirement.
+- FIG 0/15 (emergency warning system, EN 300 401 V2.2.1 clause 8.1.7, TS 104 089): only "all
+  information once per second" is checked (5.1), for the EWS signalling as a whole. The rules of
+  its phases (Trigger for at least 5 s, End once per transmission frame for 2 s, Pre-trigger once
+  per second for 3 s, FIG 0/15 at the minute's edge, alert groups, P/D flag following the seconds)
+  are not.
