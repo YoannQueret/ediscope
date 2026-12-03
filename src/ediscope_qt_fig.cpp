@@ -338,7 +338,9 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	SetVerdictHeaderTips(figs_view, 6);
 	figs_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	figs_view->setSelectionBehavior(QAbstractItemView::SelectRows);
-	tabs->addTab(figs_view, "FIGs");
+	// first: the overview of the FIC (every FIG, with the verdict of its checks)
+	tabs->insertTab(0, figs_view, "FIGs");
+	tabs->setCurrentIndex(0);
 
 	// --- "Events" tab ---
 	events_view = CreateEventsTable(tabs);
