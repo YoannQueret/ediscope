@@ -11,14 +11,19 @@ The code is in `src/fig_analyzer.cpp` / `.h` (the analysis) and `src/ediscope_qt
 
 | Document | Used for |
 |---|---|
-| ETSI TS 103 176 V2.6.1, clause 4 and table 1 | Nominal repetition rates, the "one third" minimum rate, bursts (CEI, announcements) |
-| ETSI EN 300 401 V2.1.1, clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
-| ETSI EN 300 401 V2.1.1, clauses 6.1, 6.5 | MCI signalled in every 96 ms period, multiplex reconfiguration |
-| ETSI EN 300 401 V2.1.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI) |
-| ETSI TS 102 693, ETSI EN 300 799 | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
+| ETSI TS 103 176 V2.6.1 (2026-07), clause 4 and table 1 | Nominal repetition rates, the "one third" minimum rate, bursts (CEI, announcements) |
+| ETSI TS 103 176 V2.6.1, clauses 5 and 7 | Databases and CEI (the entry is deleted), announcements |
+| ETSI EN 300 401 V2.2.1 (2026-06), clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
+| ETSI EN 300 401 V2.2.1, clauses 6.1, 6.4.1, 6.5 | MCI signalled in every 96 ms period, FIG 0/0 (fixed position, change flags), multiplex reconfiguration |
+| ETSI EN 300 401 V2.2.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI), announcement continuation |
+| ETSI TS 101 756 V2.5.1 (2025-06), annex D | FIC coding rules (FIG 0/0 and 0/7 positions maintained during a reconfiguration) |
+| ETSI TS 102 693 V1.1.2 (2009-11), ETS 300 799 (1997-09) | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
+
+The window lists them with their versions (ⓘ button, section 8).
 
 TS 103 176 clause 4 states the rule behind all verdicts: the nominal rates should be met, and
-"the actual repetition rates (...) shall not fall below one third of the nominal rates".
+"the actual repetition rates (...) shall not fall below one third of the nominal rates". FIG 0/0
+is the exception: EN 300 401 clause 6.4.1 requires it "in any 96 ms period" (section 9.5).
 
 
 ## 2. What is analysed
@@ -108,7 +113,7 @@ index, each FIC counts as the next frame.
 
 ### 3.2 Time of a FIB
 
-EN 300 401 V2.1.1 knows only transmission mode I: a transmission frame lasts 96 ms and carries 4
+EN 300 401 V2.2.1 knows only transmission mode I: a transmission frame lasts 96 ms and carries 4
 CIFs and 12 FIBs (FIBs 0-2 for CIF 4r, 3-5 for CIF 4r+1, 6-8 for CIF 4r+2, 9-11 for CIF 4r+3, clause
 5.1). All 12 FIBs are transmitted together, in the three FIC symbols at the start of the
 transmission frame.
@@ -201,7 +206,7 @@ once.
 
 | Check | FIG | Entity | Nominal | Requirement (TS 103 176) |
 |---|---|---|---|---|
-| MCI, ensemble information | 0/0 | the ensemble | 96 ms (per transmission frame) | every 96 ms |
+| MCI, ensemble information | 0/0 | the ensemble | 96 ms (per transmission frame), strictly | in every 96 ms period (EN 300 401 clause 6.4.1, see 9.5) |
 | MCI, per sub-channel | 0/1 | SubChId | 96 ms (per transmission frame) | every 96 ms |
 | MCI, per service | 0/2 | P/D + SId | 96 ms (per transmission frame) | every 96 ms |
 | MCI, per packet mode component | 0/3 | SCId | 96 ms (per transmission frame) | every 96 ms |
@@ -231,8 +236,8 @@ Notes:
   configuration and is not counted (while a reconfiguration is announced, it is collected to tell
   what the reconfiguration removes, 5.4). For the FIG 0 extensions where C/N and OE are reserved (Rfu)
   except FIG 0/19 and 0/26, a FIG with either flag set is not counted either (it would signal an
-  unknown feature). FIG 0/6, 0/21 and 0/24 use C/N for the database (5.2) and OE for other
-  ensembles.
+  unknown feature). FIG 0/6, 0/21 and 0/24 use C/N for the database (5.2); FIG 0/21 and 0/24 use OE
+  for other ensembles (for FIG 0/6, OE is reserved in EN 300 401 V2.2.1, and ignored).
 - **One occurrence per transmission frame:** an entity appearing several times in the same
   transmission frame counts once, so duplicates neither shorten intervals nor inflate burst
   counts. The FIGs tab counts every FIG sent (count, rate, bytes).
@@ -273,6 +278,12 @@ clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N 
 - **CEI** (change event indication): FIG 0/6 short form, FIG 0/21 FI list without frequencies,
   FIG 0/24 with 0 EIds, each **with C/N = 0**. With C/N = 1 it is a control function, not a CEI,
   and is not counted.
+- **A CEI deletes the entry:** "The database entry corresponding to the database key is deleted"
+  (TS 103 176 clauses 5.2.5.1, 5.3.5.1, 5.4.5.1). From the CEI on, the key (and for FIG 0/6 the
+  activation state of its linkage set) is **deleted by a CEI**: left out of the verdicts right
+  away, as no longer signalled (7.3), without being overdue first. When it is defined again (its
+  next start of database), it is judged again from its next interval. A key only seen in
+  continuations so far is awaited from the CEI on.
 
 Not verified: that every Id of a continuation recurs within 2 minutes. Only the start of database
 of each key is measured.
@@ -287,15 +298,28 @@ of each key is measured.
 - **End:** the ASw flags become all zero.
 - **Change** of the ASw flags during an announcement is forbidden (TS 103 176 clause 7.2.5): it is
   reported as a finding (the note of the event) and judged as a new start.
+- **Continuation** ("then at a rate of once per second for the duration of the announcement", EN
+  300 401 clause 8.1.6.2): expected once the start burst is over, measured **from the last
+  repetition of the start burst** (the interval between the burst and the first continuation is
+  judged), up to the first repetition of the end burst (or of the next start), which closes the
+  last interval. It isn't expected during the start burst nor between announcements (state "no
+  announcement in progress"), and its history is kept from one announcement to the next, so a long
+  interval stays in the "since start" verdict. An announcement in progress without its
+  continuation is a fault however long it lasts: the continuation is never "no longer signalled"
+  (7.3).
 - The C/N and OE flags are reserved for these FIGs and not taken into account.
 
 ### 5.4 Multiplex reconfiguration
 
-EN 300 401 clause 6.5: a reconfiguration is announced by FIG 0/0 with its change flags set ("11";
-"01" and "10", legacy, are taken the same way) and the occurrence change, the lower part of the
-CIF count of the first CIF of the next configuration - the earliest CIF ahead with that lower
-part, so at most 249 CIFs ahead. While it is announced, the MCI of the next configuration (FIG
-0/1, 0/2, 0/3, 0/8, 0/13, 0/14 with C/N = 1) is collected.
+EN 300 401 clause 6.5: a reconfiguration is announced by FIG 0/0 with its change flags set to "11"
+and the occurrence change, the lower part of the CIF count of the first CIF of the next
+configuration - the earliest CIF ahead with that lower part, so 1 to 250 CIFs ahead (an occurrence
+change equal to the lower part of the current CIF count is taken as 250 CIFs ahead, 6 s: the
+current CIF is already under way). "01" and "10" (legacy, partial next configuration) are
+recognized the same way, as receivers should (NOTE 2 of clause 6.4.1), but they make the
+reconfiguration Not compliant: "Transmission systems shall only indicate either Change flags = 0 0
+or 1 1". While it is announced, the MCI of the next configuration (FIG 0/1, 0/2, 0/3, 0/8, 0/13,
+0/14 with C/N = 1) is collected.
 
 At that first CIF, the entities of the current configuration missing from the next one are
 **removed by the reconfiguration**: left out of the verdicts right away (as no longer signalled,
@@ -317,9 +341,9 @@ Each reconfiguration is an event (check "Multiplex reconfiguration", FIG 0/0, in
 the CIF count of the switch, the services, sub-channels and components added and removed (from
 the MCI of the next configuration), and in its note:
 
-- how long in advance it was announced. It should be from 6 s (250 CIFs), which the occurrence
-  change, a modulo 250 count, can't quite express: at most 249 CIFs. Only less than 5 s is
-  pointed out, as less than the recommended 6 s - not a fault ("should");
+- how long in advance it was announced. It "should be signalled from six seconds in advance,
+  although a shorter period is permissible": only less than 5 s is pointed out, as less than the
+  recommended 6 s - not a fault;
 - "already announced when the observation started" (the lead time then unknown);
 - "the announced CIF changed", if the occurrence change did during the announcement;
 - whether the next configuration was seen long enough to tell the removals.
@@ -328,11 +352,13 @@ Its verdict is OK, or Not compliant if:
 
 - it comes less than 6 s (250 CIFs) after the previous one: "a multiplex configuration shall
   remain stable for at least six seconds";
+- it was announced with change flags "01" or "10" (see above);
 - an MCI entity of the old configuration only is still signalled (C/N = 0) within 1 s of the
   switch: the next configuration wasn't applied at the announced CIF.
 
 It is judged 1 s after the switch. An announcement withdrawn before its CIF (change flags back to
-"00") is an event too, not judged.
+"00") is an event too, not judged - unless announced with change flags "01" or "10": Not
+compliant.
 
 
 ## 6. Bursts
@@ -346,7 +372,10 @@ It is judged 1 s after the switch. An announcement withdrawn before its CIF (cha
 A burst is an **event**, judged when its window is over:
 
 - **Repetitions:** at least the nominal number over the window (e.g. 50 for a start of
-  announcement), with the "one third" rule for DEGRADED (half a repetition of rounding).
+  announcement), with the "one third" rule for DEGRADED (half a repetition of rounding). Only the
+  repetitions within the window count: the burst is closed as soon as its last transmission frame
+  is over, before the next one is analysed. A repetition after it belongs, for a CEI, to the
+  repetitions after the window (below), for a start of announcement, to its continuation (5.3).
 - **Intervals:** the longest interval between two repetitions, **including the silence from the
   last repetition to the end of the window** (to now while the window is open), so that a burst
   that stops early doesn't score better than one that slows down. The end of the window is its
@@ -405,9 +434,11 @@ An entity's interval is the number of transmission frames between two occurrence
 | Degraded | interval ≤ `3 × N` rounded up to whole transmission frames |
 | Not compliant | beyond |
 
+FIG 0/0 is judged strictly (9.5): beyond its nominal interval, it is Not compliant directly.
+
 | Nominal | OK up to | Degraded up to |
 |---|---|---|
-| 96 ms | 96 ms: present in every transmission frame | 288 ms: at most 2 transmission frames without it |
+| 96 ms | 96 ms: present in every transmission frame | 288 ms: at most 2 transmission frames without it (FIG 0/0: none) |
 | 1 s | 1056 ms (11 transmission frames) | 3072 ms (32 transmission frames) |
 | 10 s | 10.08 s (105 transmission frames) | 30.048 s (313 transmission frames) |
 | 2 min | 120 s (1250 transmission frames) | 360 s (3750 transmission frames) |
@@ -423,7 +454,9 @@ An entity's interval is the number of transmission frames between two occurrence
   signalled only once over two 96 ms periods while the next configuration is being signalled. While
   MCI with C/N = 1 is seen (FIG 0/1, 0/2, 0/3, 0/4, 0/7, 0/8, 0/13 or 0/14 with C/N = 1, since the
   previous occurrence of the entity), an MCI interval of 2 transmission frames is OK. The interval
-  itself is shown as measured (192 ms); only the verdict takes the allowance into account.
+  itself is shown as measured (192 ms); only the verdict takes the allowance into account. Not for
+  FIG 0/0: it has no next configuration to alternate with, and its position "is maintained" during
+  a reconfiguration (TS 101 756 annex D.2.1).
 - The limits of the bursts (6) are rounded the same way: "10 times per second" is OK up to 192 ms
   (2 transmission frames: a FIG sent exactly every 100 ms is now and then 2 transmission frames
   apart), Degraded up to 384 ms; the number of repetitions still has to reach the nominal one (50
@@ -447,7 +480,9 @@ altogether.
 
 Between 3 nominal intervals and that limit it is overdue, hence Not compliant, like any entity - as
 long as it is: once no longer signalled, the verdicts no longer take it into account. An entity
-removed by an announced reconfiguration is left out right away instead (5.4). The time since the
+removed by an announced reconfiguration (5.4), or a database key deleted by a CEI (5.2), is left
+out right away instead. An announcement continuation is never no longer signalled while its
+announcement is in progress (5.3). The time since the
 last occurrence is measured as in 3.3: an absence that might be due to missing data doesn't make an
 entity no longer signalled.
 
@@ -473,14 +508,17 @@ The first time it is opened, the window takes the size of the main window and is
 that the tables, the entities with their two verdicts and their state next to the histogram, have
 as much room as the main window); afterwards it keeps the size and position it is given.
 
-- **Summary:** observation time and counters (section 4), with the FIC capacity note.
+- **Summary:** observation time and counters (section 4), with the FIC capacity note. Next to
+  `Reset`, the ⓘ button lists the standards followed (section 1) with their versions, and the
+  reading of the repetition rates (9.4).
 - **Repetition (ETSI):** one row per check that has seen something: FIG, usage, requirement, what
   was measured (with the number of entities no longer signalled), worst interval, verdicts since
   start and over the last 60 s. Selecting a check shows:
   - for a periodic check, its entities: repetitions, minimum/average/maximum interval, time since
     the last occurrence, number of intervals not measurable (3.3; the current one included),
     verdicts since start and over the last 60 s, state ("no start of database", "no longer
-    signalled, last seen hh:mm:ss", "removed by the reconfiguration, last seen hh:mm:ss");
+    signalled, last seen hh:mm:ss", "removed by the reconfiguration, last seen hh:mm:ss", "deleted
+    by a CEI, last seen hh:mm:ss", "no announcement in progress");
   - for a burst check, its events (laid out as in the Events tab);
   - the distribution (histogram) of the intervals, for the check or the selected entity/event, in
     classes relative to the nominal interval: ≤ 1×, ≤ 1.5×, ≤ 2×, ≤ 3× (the minimum allowed), ≤ 5×,
@@ -528,6 +566,40 @@ EN 300 401 clause 6.1: "The complete MCI for one configuration shall normally be
 period". MCI is therefore judged per 96 ms transmission frame (7.2): an MCI entity must be present in
 every transmission frame, whatever its position among the 12 FIBs.
 
+### 9.4 Repetition rate, interval and period
+
+The standards define neither "repetition rate", "interval" nor "period", and use two kinds of
+requirements:
+
+- **periods**: a whole set within a time window - "the complete MCI for one configuration (...) in a
+  96ms period", next and current configuration "within two consecutive 96ms periods", "complete
+  database in two minutes", "once per second for a period of five seconds" (CEI);
+- **rates**: "once per second", "10 times per second", "once per 10 seconds".
+
+The analysis always measures the **interval** between two occurrences of each entity, and reads a
+rate as the longest interval allowed (rounded up to whole transmission frames). For a period, this
+is equivalent: every entity of a set within at most k transmission frames of each other is the
+whole set in any window of k transmission frames (sliding). Other readings were rejected:
+
+- "at least once in each 1 s period", periods aligned on a fixed time: nothing to align them on is
+  defined, and it would allow almost 2 s between two occurrences (almost 6 s at one third);
+- an average rate: it bounds no acquisition time.
+
+TR 101 496-2 ("at regular intervals (i.e. at the recommended data repetition rates)") and TS 103 176
+("at least every 1 s") support the interval reading. Its limits: a set is only checked through the
+entities seen - an entity never sent is invisible (section 10), and the bursts, periods tied to an
+event, are judged as events (section 6).
+
+### 9.5 FIG 0/0, strictly
+
+EN 300 401 clause 6.4.1: "In any 96 ms period, the FIG 0/0 shall be transmitted in a fixed time
+position" - no "normally", no exception; TS 101 756 annex D.2.1: "When there is a reconfiguration,
+these positions are maintained (...) These rules apply even when repetition rates are lowered due
+to a larger number of service components". FIG 0/0 is therefore judged without the "one third"
+tolerance of TS 103 176 clause 4 and without the reconfiguration allowance (7.2): a transmission
+frame without FIG 0/0 is Not compliant. Its position within the transmission frame isn't checked
+(section 10).
+
 
 ## 10. Not covered
 
@@ -539,3 +611,18 @@ every transmission frame, whatever its position among the 12 FIBs.
 - The completeness of database continuations (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
+- The completeness of the MCI: an entity never sent is invisible. The number of services of FIG
+  0/7, meant for that ("A receiver can use the Services field to determine if the complete MCI has
+  been received", EN 300 401 clause 6.4.2), isn't compared with the services of FIG 0/2, nor the
+  sub-channels and packet mode components referred to by FIG 0/2 with those of FIG 0/1, 0/3 and
+  0/14.
+- The position of FIG 0/0 (the first FIG of the first FIB of the transmission frame) and of FIG
+  0/7 (the second FIG, in the same FIB), EN 300 401 clauses 6.4.1 and 6.4.2; the Count field of
+  FIG 0/7 (one more per reconfiguration).
+- "The complete database entry for each key should generally be transmitted within 10 seconds"
+  (EN 300 401 clause 8.1, TS 103 176 clause 5): a period from the start of database to its last
+  continuation, not measured.
+- FIG 0/8 and FIG 0/13 of a same component "in the FIBs corresponding to the same CIF" (EN 300 401
+  clause 6.1).
+- FIG 0/15 (emergency warning, EN 300 401 V2.2.1 clause 8.1.7): its rates are in another
+  specification (TS 104 089); listed in the FIGs tab without a requirement.

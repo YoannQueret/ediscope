@@ -97,6 +97,9 @@ public:
 	virtual ~AACDecoder() {}
 
 	virtual void DecodeFrame(uint8_t *data, size_t len) = 0;
+
+	// the AAC decoder library compiled in, with its version - e.g. "FAAD2 2.11.2"
+	static std::string LibraryDescription();
 };
 
 

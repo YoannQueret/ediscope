@@ -18,6 +18,8 @@
 
 #include "fic_decoder.h"
 
+#include <algorithm>
+
 
 // --- FICDecoder -----------------------------------------------------------------
 const std::chrono::seconds FICDecoder::service_timeout{3};
@@ -121,11 +123,11 @@ void FICDecoder::ProcessFIG0(const uint8_t *data, size_t len) {
 		return;
 	}
 	if(header.extension == 21) {
-		ProcessFIG0_21(data, len, header.oe);
+		ProcessFIG0_21(data, len, header.oe, header.cn);
 		return;
 	}
 	if(header.extension == 24) {
-		ProcessFIG0_24(data, len, header.oe, header.pd);
+		ProcessFIG0_24(data, len, header.oe, header.pd, header.cn);
 		return;
 	}
 
@@ -1076,10 +1078,19 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 		int key = ServiceLinkingKey(pd, sh, ils, lsn);
 
 		if(!id_list_flag) {
-			// CEI ("Id List flag = 0"): this set's database changed - drop whatever was cached
-			// for it so it gets rebuilt cleanly from the next full (non-CEI) occurrence, instead
-			// of silently going stale
-			service_linking_sets.erase(key);
+			// short form: with C/N = 0 a CEI (TS 103 176 clause 5.2.5.1: "The database entry
+			// corresponding to the database key is deleted") - with C/N = 1 the activation state of
+			// the linkage set (clause 5.2.5.3: "the last received LA flag"), its members unchanged
+			if(first_in_db) {
+				service_linking_sets.erase(key);
+			} else {
+				std::map<int, FIC_SERVICE_LINKING_SET>::iterator it = service_linking_sets.find(key);
+				if(it != service_linking_sets.end() && it->second.active != la) {
+					it->second.active = la;
+					Log("Linkage set LSN " + StringTools::IntToHex(lsn, 3) + " now " + (la ? "active" : "inactive"));
+					observer->FICChangeServiceLinking(key, it->second);
+				}
+			}
 			continue;
 		}
 
@@ -1168,8 +1179,10 @@ int FICDecoder::FrequencyInfoKey(bool oe, uint32_t id, int rm) {
 	return (oe ? (1 << 20) : 0) | (int) (id << 4) | rm;
 }
 
-void FICDecoder::ProcessFIG0_21(const uint8_t *data, size_t len, bool oe) {
-	// FIG 0/21 - Frequency Information (ETSI EN 300 401 clause 8.1.8)
+void FICDecoder::ProcessFIG0_21(const uint8_t *data, size_t len, bool oe, bool cn) {
+	// FIG 0/21 - Frequency Information (ETSI EN 300 401 clause 8.1.8). C/N = 0: start of database,
+	// C/N = 1: continuation - the frequencies of both make up the database entry (TS 103 176 clause
+	// 5.4.5.2: "aggregate the information"); an entry only changes through a CEI, which deletes it
 
 	for(size_t group_offset = 0; group_offset + 2 <= len;) {
 		size_t length_of_fi_list = (data[group_offset] << 8 | data[group_offset + 1]) & 0x1F;
@@ -1195,9 +1208,10 @@ void FICDecoder::ProcessFIG0_21(const uint8_t *data, size_t len, bool oe) {
 			int key = FrequencyInfoKey(oe, id_field, rm);
 
 			if(length_of_freq_list == 0) {
-				// CEI ("Length of Freq list = 0"): this entry's database changed - drop whatever
-				// was cached for it so it gets rebuilt from the next full (non-CEI) occurrence
-				frequency_infos.erase(key);
+				// no frequencies: with C/N = 0 a CEI - this entry's database changes, so drop it until
+				// it is defined again; with C/N = 1 a control function (TS 103 176 clause 5.4.5.1)
+				if(!cn)
+					frequency_infos.erase(key);
 				offset = freq_list_end;
 				continue;
 			}
@@ -1257,8 +1271,25 @@ void FICDecoder::ProcessFIG0_21(const uint8_t *data, size_t len, bool oe) {
 			}
 			offset = freq_list_end;
 
+			// added to the entry (start of database and continuations alike), each frequency once
+			fic_frequency_infos_t::const_iterator existing = frequency_infos.find(key);
+			if(existing != frequency_infos.end()) {
+				FIC_FREQUENCY_INFO merged = existing->second;
+				merged.continuity = new_info.continuity;
+				for(const FIC_FI_DAB_FREQ& f : new_info.dab_freqs)
+					if(std::find(merged.dab_freqs.begin(), merged.dab_freqs.end(), f) == merged.dab_freqs.end())
+						merged.dab_freqs.push_back(f);
+				for(const FIC_FI_FM_FREQ& f : new_info.fm_freqs)
+					if(std::find(merged.fm_freqs.begin(), merged.fm_freqs.end(), f) == merged.fm_freqs.end())
+						merged.fm_freqs.push_back(f);
+				for(const FIC_FI_OTHER_FREQ& f : new_info.other_freqs)
+					if(std::find(merged.other_freqs.begin(), merged.other_freqs.end(), f) == merged.other_freqs.end())
+						merged.other_freqs.push_back(f);
+				new_info = merged;
+			}
+
 			FIC_FREQUENCY_INFO& current_info = frequency_infos[key];
-			if(current_info != new_info) {
+			if(existing == frequency_infos.end() || current_info != new_info) {
 				current_info = new_info;
 
 				size_t count = current_info.range == FIC_FREQUENCY_INFO::DAB_ENSEMBLE ? current_info.dab_freqs.size() :
@@ -1288,8 +1319,10 @@ int64_t FICDecoder::OEServiceKey(bool oe, bool pd, uint32_t sid) {
 	return ((int64_t) (oe ? 1 : 0) << 33) | ((int64_t) (pd ? 1 : 0) << 32) | (int64_t) sid;
 }
 
-void FICDecoder::ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool pd) {
-	// FIG 0/24 - OE Services (ETSI EN 300 401 clause 8.1.10)
+void FICDecoder::ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool pd, bool cn) {
+	// FIG 0/24 - OE Services (ETSI EN 300 401 clause 8.1.10). C/N = 0: start of database, C/N = 1:
+	// continuation - the EIds of both make up the database entry (TS 103 176 clause 5.3.5.2:
+	// "aggregate the EIds"); an entry only changes through a CEI, which deletes it
 	size_t sid_bytes = pd ? 4 : 2;
 
 	for(size_t offset = 0; offset + sid_bytes + 1 <= len;) {
@@ -1305,9 +1338,10 @@ void FICDecoder::ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool p
 		int64_t key = OEServiceKey(oe, pd, sid);
 
 		if(number_of_eids == 0) {
-			// CEI ("Number of EIds = 0"): this service's database changed - drop whatever was
-			// cached for it so it gets rebuilt cleanly from the next full (non-CEI) occurrence
-			oe_services.erase(key);
+			// no EIds: with C/N = 0 a CEI - this service's database changes, so drop it until it is
+			// defined again; with C/N = 1 a control function (TS 103 176 clause 5.3.5.1)
+			if(!cn)
+				oe_services.erase(key);
 			continue;
 		}
 
@@ -1324,8 +1358,18 @@ void FICDecoder::ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool p
 			offset += 2;
 		}
 
+		// added to the entry (start of database and continuations alike), each EId once
+		fic_oe_services_t::const_iterator existing = oe_services.find(key);
+		if(existing != oe_services.end()) {
+			std::vector<int> eids = existing->second.eids;
+			for(int eid : new_entry.eids)
+				if(std::find(eids.begin(), eids.end(), eid) == eids.end())
+					eids.push_back(eid);
+			new_entry.eids = eids;
+		}
+
 		FIC_OE_SERVICE& current = oe_services[key];
-		if(current != new_entry) {
+		if(existing == oe_services.end() || current != new_entry) {
 			current = new_entry;
 
 			std::string eids_str;

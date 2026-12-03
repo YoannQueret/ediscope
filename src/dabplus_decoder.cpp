@@ -375,6 +375,35 @@ void RSDecoder::DecodeSuperframe(uint8_t *sf, size_t sf_len, int& total_corr_cou
 
 
 // --- AACDecoder -----------------------------------------------------------------
+std::string AACDecoder::LibraryDescription() {
+#ifdef EDISCOPE_AAC_FAAD2
+	// asked to the library actually loaded (the FAAD2_VERSION of the header may be "unknown")
+	char *faad_id = nullptr;
+	char *faad_copyright = nullptr;
+	NeAACDecGetVersion(&faad_id, &faad_copyright);
+	return faad_id && *faad_id ? "FAAD2 " + std::string(faad_id) : "FAAD2";
+#endif
+#ifdef EDISCOPE_AAC_FDKAAC
+	// the package version is only known at build time (pkg-config); the library itself only
+	// knows the version of its decoder module
+	std::string desc = EDISCOPE_FDKAAC_PACKAGE;
+	if(*EDISCOPE_FDKAAC_VERSION)
+		desc += " " EDISCOPE_FDKAAC_VERSION;
+
+	LIB_INFO info[FDK_MODULE_LAST];
+	FDKinitLibInfo(info);
+	if(aacDecoder_GetLibInfo(info) == 0) {
+		for(int i = 0; i < FDK_MODULE_LAST; i++) {
+			if(info[i].module_id == FDK_AACDEC) {
+				desc += " (AAC decoder library " + std::string(info[i].versionStr) + ")";
+				break;
+			}
+		}
+	}
+	return desc;
+#endif
+}
+
 AACDecoder::AACDecoder(std::string decoder_name, SubchannelSinkObserver* observer, SuperframeFormat sf_format) {
 	fprintf(stderr, "AACDecoder: using decoder '%s'\n", decoder_name.c_str());
 

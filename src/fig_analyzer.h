@@ -33,9 +33,10 @@
 
 // --- FIG analysis -----------------------------------------------------------------
 // Measures how often every FIG is repeated in the FIC, and checks it against the repetition rates
-// of ETSI TS 103 176 V2.6.1 clause 4 and table 1 (which builds on ETSI EN 300 401 clause 6.1):
+// of ETSI TS 103 176 V2.6.1 clause 4 and table 1 (which builds on ETSI EN 300 401 V2.2.1 clause 6.1):
 //
-// - MCI (FIG 0/0, 0/1, 0/2, 0/3, 0/7, 0/14): all of it every 96 ms; FIG 0/8 and FIG 0/13: at
+// - MCI (FIG 0/0, 0/1, 0/2, 0/3, 0/7, 0/14): all of it every 96 ms - FIG 0/0 strictly, in every
+//   96 ms period (EN 300 401 clause 6.4.1, no "one third" tolerance); FIG 0/8 and FIG 0/13: at
 //   least every 1 s (clause 4 only exempts FIG 0/8 for data components, but annex F's compliant
 //   example signals FIG 0/8 for every component at 1 s - followed here)
 // - SI (FIG 0/5, 0/9, 0/10, 0/17, 0/18, 0/20, 0/25, 1/x, 2/x): once per second
@@ -191,6 +192,9 @@ struct FIG_ANALYSIS_SNAPSHOT {
 class FIGAnalyzer {
 private:
 	enum class CheckKind {PERIODIC, BURST};
+	// why an entity is out of the verdicts before its time: removed by a multiplex reconfiguration,
+	// or its database entry deleted by a CEI (TS 103 176 clause 5.2.5.1, 5.3.5.1, 5.4.5.1)
+	enum class Removal {NONE, RECONFIGURATION, CEI};
 
 	struct Entity {
 		std::string name;
@@ -202,7 +206,12 @@ private:
 		time_t last_seen = 0;		// wall clock
 		std::deque<std::pair<double, double>> recent;	// (end, interval for the verdict) of the intervals ended in the last 60 s
 		double last_closed_ms = -1;	// interval for the verdict of the last ended interval
-		bool removed = false;		// removed by a multiplex reconfiguration (see Reconfigure)
+		Removal removal = Removal::NONE;	// out of the verdicts until signalled again (see Reconfigure, CEI)
+		// announcement continuation (see Announcement): not expected between announcements, nor
+		// during the start burst - and once the start burst is over, expected from its last
+		// repetition (anchor_ms) rather than from the last occurrence
+		bool suspended = false;
+		double anchor_ms = -1;
 	};
 
 	struct Check {
@@ -212,6 +221,8 @@ private:
 		CheckKind kind;
 		double nominal_ms;			// periodic: nominal interval; burst: nominal interval during the burst
 		double burst_window_ms;		// burst: how long the burst shall last
+		bool strict;				// periodic: no "one third" tolerance (beyond the nominal: FAIL), no reconfiguration allowance
+		bool announcement = false;	// announcement continuation: expected for the whole announcement, never "no longer signalled"
 		std::map<uint64_t, Entity> entities;
 		int events;
 		int order;			// definition order, for display
@@ -253,11 +264,13 @@ private:
 		int64_t switch_pos = -1;	// frame position of that first CIF
 		double next_first_ms = -1;	// when MCI of the next configuration was first seen
 		std::map<std::string, std::set<uint64_t>> next_entities;	// check -> entities of the next configuration (MCI with C/N = 1)
+		int legacy_flags = 0;		// change flags "01" (bit 1) and "10" (bit 2) seen: no longer allowed in transmission
 		std::string note;			// findings while announced
 	};
 
 	// announcement switching state of one cluster (FIG 0/19) or OE cluster (FIG 0/26)
 	struct Cluster {
+		std::string name;		// e.g. "Cluster 01"
 		bool active = false;
 		uint16_t asw = 0;
 		bool new_flag = false;	// of the last occurrence
@@ -348,11 +361,15 @@ private:
 	Event *reconf_event;		// the last reconfiguration's event, while its window is open
 
 	void InitChecks();
-	void AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms = 0);
+	void AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms = 0, bool strict = false);
 	void Occurrence(const std::string& check_id, uint64_t key, const std::string& name);
+	void Interval(const std::string& check_id, const Check& check, Entity& entity, double from_ms);
+	void SuspendContinuation(const std::string& check_id, uint64_t key, bool close);
+	void ResumeContinuation(const std::string& check_id, uint64_t key, const std::string& name, double from_ms);
 	void Continuation(const std::string& check_id, uint64_t key, const std::string& name);
 	void MCI(bool cn, const std::string& check_id, uint64_t key, const std::string& name);
-	void ReconfigurationAnnounced(int occurrence, int cif_low);
+	void ReconfigurationAnnounced(int flags, int occurrence, int cif_low);
+	static std::string LegacyFlagsNote(int legacy_flags);
 	void ReconfigurationWithdrawn();
 	void Reconfigure();
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
@@ -363,6 +380,7 @@ private:
 	void TrimEvents(const std::string& check_id);
 	void ForgetEvent(const Event *event);
 	void CloseExpiredEvents();
+	static double WindowEnd(const Event& event);
 
 	Anomaly* LastAnomaly(AnomalyKind kind, const std::string& key);
 	Anomaly& NewAnomaly(AnomalyKind kind, const std::string& key);
@@ -376,7 +394,7 @@ private:
 
 	int FrameIndex(int dlfc, int fct, int fp, int& modulus);
 	void AddMissing(int64_t first_tf, int64_t last_tf);
-	double VerdictGap(double gap_ms, double from_ms, double nominal_ms) const;
+	double VerdictGap(double gap_ms, double from_ms, const Check& check) const;
 	bool MissingBetween(double a_ms, double b_ms) const;
 	double MeasureGap(double a_ms, double b_ms, double limit_ms, bool& measurable) const;
 
@@ -389,7 +407,7 @@ private:
 	static double OKLimit(double nominal_ms);
 	static double DegradedLimit(double nominal_ms);
 	static double NoLongerSignalledLimit(double nominal_ms);
-	static FIGVerdict PeriodicVerdict(double max_gap_ms, bool has_closed_gap, double nominal_ms);
+	static FIGVerdict PeriodicVerdict(double max_gap_ms, bool has_closed_gap, const Check& check);
 	double EventMaxGap(const Event& event) const;
 	FIGVerdict EventVerdict(const Event& event) const;
 public:

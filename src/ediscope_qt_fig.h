@@ -83,6 +83,7 @@ private:
 	QString selected_check;			// fig + usage of the selected check, kept across refreshes
 
 	void Refresh();
+	void ShowStandards();
 	void RefreshDetail();
 	void RefreshHistogram();
 	void RefreshAnomalies();

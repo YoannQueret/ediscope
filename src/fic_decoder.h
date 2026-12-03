@@ -597,8 +597,8 @@ private:
 	void ProcessFIG0_18(const uint8_t *data, size_t len);
 	void ProcessFIG0_19(const uint8_t *data, size_t len);
 	void ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool first_in_db);
-	void ProcessFIG0_21(const uint8_t *data, size_t len, bool oe);
-	void ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool pd);
+	void ProcessFIG0_21(const uint8_t *data, size_t len, bool oe, bool cn);
+	void ProcessFIG0_24(const uint8_t *data, size_t len, bool oe, bool pd, bool cn);
 	void ProcessFIG0_25(const uint8_t *data, size_t len);
 	void ProcessFIG0_26(const uint8_t *data, size_t len);
 

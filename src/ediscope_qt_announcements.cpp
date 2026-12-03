@@ -151,7 +151,7 @@ EDIScopeQtAnnouncementsWindow::EDIScopeQtAnnouncementsWindow(QWidget *parent) :
 	header->addWidget(reset_button);
 	layout->addLayout(header);
 
-	QLabel *note = new QLabel("ETSI EN 300 401 V2.1.1 clause 8.1.6. States: ▶ announcement in progress, ■ ended, "
+	QLabel *note = new QLabel("ETSI EN 300 401 V2.2.1 clause 8.1.6. States: ▶ announcement in progress, ■ ended, "
 			"✗ lost (no longer signalled, without its end). Times are local, as received.", this);
 	note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(note, "muted");

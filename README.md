@@ -576,3 +576,11 @@ GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+
+## Acknowledgements
+
+EDIScope started as a fork of [DABlin](https://github.com/Opendigitalradio/dablin)
+by Stefan Pöschel, who wrote between 2015 and 2024 the decoding engine it is built
+on: ETI and EDI input, FIC/FIG decoding, DAB and DAB+ audio, PAD with DLS, DL+ and
+MOT slideshow.

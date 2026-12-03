@@ -31,7 +31,7 @@
 
 
 static const double FRAME_MS = 24.0;
-// transmission mode I (the only one in EN 300 401 V2.1.1): a transmission frame of 96 ms carries 4
+// transmission mode I (the only one in EN 300 401 V2.2.1): a transmission frame of 96 ms carries 4
 // CIFs and their 12 FIBs, all sent in the FIC symbols at its start - what a receiver gets on air
 static const int FRAMES_PER_TF = 4;
 static const double TF_MS = FRAMES_PER_TF * FRAME_MS;
@@ -133,7 +133,7 @@ FIGAnalyzer::FIGAnalyzer() {
 	Reset();
 }
 
-void FIGAnalyzer::AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms) {
+void FIGAnalyzer::AddCheck(const std::string& id, const std::string& fig, const std::string& usage, const std::string& requirement, CheckKind kind, double nominal_ms, double burst_window_ms, bool strict) {
 	Check& check = checks[id];
 	check.fig = fig;
 	check.usage = usage;
@@ -141,6 +141,7 @@ void FIGAnalyzer::AddCheck(const std::string& id, const std::string& fig, const 
 	check.kind = kind;
 	check.nominal_ms = nominal_ms;
 	check.burst_window_ms = burst_window_ms;
+	check.strict = strict;
 	check.events = 0;
 	check.order = (int) checks.size();
 }
@@ -150,7 +151,10 @@ void FIGAnalyzer::InitChecks() {
 	// at least every 1 s), SI once per second; table 1 for the complex SI FIGs
 	const CheckKind P = CheckKind::PERIODIC;
 	const CheckKind B = CheckKind::BURST;
-	AddCheck("0/0",    "FIG 0/0",  "MCI, ensemble information",                   "every 96 ms", P, 96);
+	// EN 300 401 V2.2.1 clause 6.4.1: "In any 96 ms period, the FIG 0/0 shall be transmitted in a
+	// fixed time position" - no "normally", no exception: judged strictly (TS 101 756 annex D.2.1:
+	// "When there is a reconfiguration, these positions are maintained")
+	AddCheck("0/0",    "FIG 0/0",  "MCI, ensemble information",                   "in every 96 ms period, strictly (EN 300 401 clause 6.4.1)", P, 96, 0, true);
 	AddCheck("0/1",    "FIG 0/1",  "MCI, per sub-channel",                        "every 96 ms", P, 96);
 	AddCheck("0/2",    "FIG 0/2",  "MCI, per service",                            "every 96 ms", P, 96);
 	AddCheck("0/3",    "FIG 0/3",  "MCI, per packet mode component (SCId)",       "every 96 ms", P, 96);
@@ -183,8 +187,12 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/26e",  "FIG 0/26", "End of OE announcement",                      "10 times per second for 2 seconds", B, 100, 2000);
 	AddCheck("1",      "FIG 1/x",  "SI, labels (FIG 1/0, 1/1, 1/4, 1/5, 1/6)",    "once per second", P, 1000);
 	AddCheck("2",      "FIG 2/x",  "SI, extended labels",                         "once per second", P, 1000);
-	// EN 300 401 clause 6.5 - one event per reconfiguration, judged over 1 s after the switch
-	AddCheck("reconf", "FIG 0/0",  "Multiplex reconfiguration",                   "announced about 6 seconds in advance, stable for at least 6 seconds (EN 300 401)", B, 0, 1000);
+	// "for the duration of the announcement" (EN 300 401 clause 8.1.6.2): an announcement in progress
+	// without its continuation is a fault however long it lasts, not a signalling that stopped
+	checks["0/19c"].announcement = true;
+	checks["0/26c"].announcement = true;
+	// EN 300 401 clauses 6.4.1 and 6.5 - one event per reconfiguration, judged over 1 s after the switch
+	AddCheck("reconf", "FIG 0/0",  "Multiplex reconfiguration",                   "change flags 11, announced from 6 seconds in advance (recommended), stable for at least 6 seconds (EN 300 401)", B, 0, 1000);
 }
 
 void FIGAnalyzer::Reset() {
@@ -643,6 +651,10 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	if(reconf.announced && frame_pos >= reconf.switch_pos)
 		Reconfigure();
 
+	// the bursts whose window is over: before this frame's FIBs, so that a repetition after the
+	// window isn't counted in it
+	CloseExpiredEvents();
+
 	size_t fib_count = len / 32;
 	for(fib_in_frame = 0; fib_in_frame < fib_count; fib_in_frame++)
 		ProcessFIB(data + fib_in_frame * 32);
@@ -937,11 +949,11 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				mismatch_open = false;
 			}
 		}
-		// a reconfiguration announced (change flags, normally "11"; "01" and "10" legacy) with the
-		// occurrence change, or no longer
+		// a reconfiguration announced (change flags "11"; "01" and "10", legacy, are recognized - but
+		// no longer allowed in transmission, see Reconfigure) with the occurrence change, or no longer
 		if(data[2] >> 6) {
 			if(fits(0, 5))
-				ReconfigurationAnnounced(data[4], data[3]);
+				ReconfigurationAnnounced(data[2] >> 6, data[4], data[3]);
 		} else if(reconf.announced) {
 			ReconfigurationWithdrawn();
 		}
@@ -1230,13 +1242,13 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 		return;
 	const Check& check = it->second;
 	Entity& entity = it->second.entities[key];
-	if(entity.gaps.count == 0) {
+	if(entity.gaps.count == 0 && entity.anchor_ms < 0) {
 		entity.name = name;
-	} else if(entity.removed) {
+	} else if(entity.removal == Removal::RECONFIGURATION) {
 		// removed by a reconfiguration, yet signalled: for MCI right after the switch, the next
 		// configuration wasn't applied as announced (SI and labels needn't stop at that very CIF);
 		// later, added again (by another reconfiguration) - either way judged again from its next interval
-		entity.removed = false;
+		entity.removal = Removal::NONE;
 		bool mci = check_id == "0/1" || check_id == "0/2" || check_id == "0/3" || check_id == "0/8p" || check_id == "0/8d" || check_id == "0/13" || check_id == "0/14";
 		if(mci && reconf_event && !reconf_event->complete) {
 			reconf_event->fixed_verdict = FIGVerdict::FAIL;
@@ -1244,33 +1256,85 @@ void FIGAnalyzer::Occurrence(const std::string& check_id, uint64_t key, const st
 			if(reconf_event->note.find("still signalled after the switch") == std::string::npos)
 				reconf_event->note += (reconf_event->note.empty() ? "" : "; ") + finding;
 		}
+	} else if(entity.removal == Removal::CEI) {
+		// its database entry deleted by a CEI, now defined again: judged again from its next interval
+		entity.removal = Removal::NONE;
+	} else if(entity.suspended) {
+		// an announcement continuation not expected (e.g. its start burst no longer known): judged
+		// from its next interval
+		entity.suspended = false;
+	} else if(entity.anchor_ms >= 0) {
+		// the first continuation after the start burst: measured from its last repetition
+		if(now_ms > entity.anchor_ms)
+			Interval(check_id, check, entity, entity.anchor_ms);
 	} else {
 		// one occurrence per transmission frame
 		if(now_ms == entity.gaps.last_ms)
 			return;
-		bool measurable;
-		double gap = MeasureGap(entity.gaps.last_ms, now_ms, OKLimit(check.nominal_ms), measurable);
-		if(measurable && gap > NoLongerSignalledLimit(check.nominal_ms)) {
-			// back after being no longer signalled: judged again from its next interval on
-			Event& event = OpenEvent(check_id, entity.name, "Signalled again after " + FormatInterval(gap), 0, check.nominal_ms, false);
-			event.judged = false;
-			AddToEvent(event);
-			event.complete = true;
-		} else if(measurable) {
-			double verdict_gap = VerdictGap(gap, entity.gaps.last_ms, check.nominal_ms);
-			entity.gaps.AddGap(gap);
-			entity.verdict_gap_ms = std::max(entity.verdict_gap_ms, verdict_gap);
-			entity.histogram.Add(gap, check.nominal_ms);
-			entity.last_closed_ms = verdict_gap;
-			entity.recent.emplace_back(now_ms, verdict_gap);
-			while(!entity.recent.empty() && entity.recent.front().first < now_ms - LAST_MS)
-				entity.recent.pop_front();
-		} else {
-			entity.gaps.unmeasurable++;
-		}
+		Interval(check_id, check, entity, entity.gaps.last_ms);
 	}
+	entity.anchor_ms = -1;
+	entity.suspended = false;
 	entity.gaps.Occurred(now_ms);
 	entity.last_seen = time(nullptr);
+}
+
+// an interval of an entity, from from_ms to now, ended (by an occurrence, or by the end of an
+// announcement for its continuation)
+void FIGAnalyzer::Interval(const std::string& check_id, const Check& check, Entity& entity, double from_ms) {
+	bool measurable;
+	double gap = MeasureGap(from_ms, now_ms, OKLimit(check.nominal_ms), measurable);
+	if(measurable && gap > NoLongerSignalledLimit(check.nominal_ms) && !check.announcement) {
+		// back after being no longer signalled: judged again from its next interval on
+		Event& event = OpenEvent(check_id, entity.name, "Signalled again after " + FormatInterval(gap), 0, check.nominal_ms, false);
+		event.judged = false;
+		AddToEvent(event);
+		event.complete = true;
+	} else if(measurable) {
+		double verdict_gap = VerdictGap(gap, from_ms, check);
+		entity.gaps.AddGap(gap);
+		entity.verdict_gap_ms = std::max(entity.verdict_gap_ms, verdict_gap);
+		entity.histogram.Add(gap, check.nominal_ms);
+		entity.last_closed_ms = verdict_gap;
+		entity.recent.emplace_back(now_ms, verdict_gap);
+		while(!entity.recent.empty() && entity.recent.front().first < now_ms - LAST_MS)
+			entity.recent.pop_front();
+	} else {
+		entity.gaps.unmeasurable++;
+	}
+}
+
+// The continuation of an announcement (once per second, EN 300 401 clause 8.1.6.2: "for the duration
+// of the announcement") isn't expected during the start burst, nor between announcements; its
+// history is kept. close: the announcement ends (or a new one starts) now - the interval since the
+// last continuation (or since the start burst) ends here.
+void FIGAnalyzer::SuspendContinuation(const std::string& check_id, uint64_t key, bool close) {
+	std::map<std::string, Check>::iterator it = checks.find(check_id);
+	if(it == checks.end())
+		return;
+	std::map<uint64_t, Entity>::iterator eit = it->second.entities.find(key);
+	if(eit == it->second.entities.end())
+		return;
+	Entity& entity = eit->second;
+	if(close && !entity.suspended) {
+		double from_ms = entity.anchor_ms >= 0 ? entity.anchor_ms : entity.gaps.last_ms;
+		if((entity.gaps.count || entity.anchor_ms >= 0) && now_ms > from_ms)
+			Interval(check_id, it->second, entity, from_ms);
+	}
+	entity.suspended = true;
+	entity.anchor_ms = -1;
+}
+
+// the start burst of an announcement still in progress is over: its continuation is expected from
+// the last repetition of the burst on
+void FIGAnalyzer::ResumeContinuation(const std::string& check_id, uint64_t key, const std::string& name, double from_ms) {
+	std::map<std::string, Check>::iterator it = checks.find(check_id);
+	if(it == checks.end())
+		return;
+	Entity& entity = it->second.entities[key];
+	entity.name = name;
+	entity.suspended = false;
+	entity.anchor_ms = from_ms;
 }
 
 // a database key in a continuation (C/N = 1): not a cycle occurrence, but a key never seen with a
@@ -1303,33 +1367,58 @@ void FIGAnalyzer::MCI(bool cn, const std::string& check_id, uint64_t key, const 
 		reconf.next_first_ms = now_ms;
 }
 
-// FIG 0/0 with change flags: the next configuration applies from the first CIF whose lower CIF count
-// part is the occurrence change - at most 249 CIFs ahead (an equal one would be the current CIF)
-void FIGAnalyzer::ReconfigurationAnnounced(int occurrence, int cif_low) {
-	if(occurrence >= 250 || cif_low >= 250 || (reconf.announced && reconf.occurrence == occurrence))
+// FIG 0/0 with change flags: the next configuration applies from "the earliest CIF of which the lower
+// part CIF count equals to the value signalled as occurrence change" (EN 300 401 clause 6.5) - 1 to
+// 250 CIFs ahead (an equal lower part is taken as the one 250 CIFs ahead, i.e. 6 s: the current CIF is
+// already under way). Change flags "01" and "10" (legacy) are recognized, but "Transmission systems
+// shall only indicate either Change flags = 0 0 or 1 1" (clause 6.4.1): noted, judged in Reconfigure.
+void FIGAnalyzer::ReconfigurationAnnounced(int flags, int occurrence, int cif_low) {
+	if(occurrence >= 250 || cif_low >= 250)
 		return;
-	int64_t ahead = (occurrence - cif_low + 250) % 250;
-	if(ahead == 0)
-		ahead = 250;
-	if(reconf.announced) {
-		reconf.note += std::string(reconf.note.empty() ? "" : "; ") + "the announced CIF changed (from lower part " +
-				std::to_string(reconf.occurrence) + " to " + std::to_string(occurrence) + ")";
-	} else {
-		reconf.announced = true;
-		reconf.announce_pos = frame_pos;
+	if(!reconf.announced || reconf.occurrence != occurrence) {
+		int64_t ahead = (occurrence - cif_low + 250) % 250;
+		if(ahead == 0)
+			ahead = 250;
+		if(reconf.announced) {
+			reconf.note += std::string(reconf.note.empty() ? "" : "; ") + "the announced CIF changed (from lower part " +
+					std::to_string(reconf.occurrence) + " to " + std::to_string(occurrence) + ")";
+		} else {
+			reconf.announced = true;
+			reconf.announce_pos = frame_pos;
+		}
+		reconf.occurrence = occurrence;
+		reconf.switch_pos = frame_pos + ahead;
 	}
-	reconf.occurrence = occurrence;
-	reconf.switch_pos = frame_pos + ahead;
+	if(flags != 3)
+		reconf.legacy_flags |= 1 << flags;
+}
+
+// the finding for change flags "01" / "10" seen during an announcement (empty if none)
+std::string FIGAnalyzer::LegacyFlagsNote(int legacy_flags) {
+	if(!legacy_flags)
+		return "";
+	std::string flags;
+	if(legacy_flags & 2)
+		flags = "01 (next sub-channel organization only)";
+	if(legacy_flags & 4)
+		flags += std::string(flags.empty() ? "" : " and ") + "10 (next service organization only)";
+	return "change flags " + flags + ", legacy - transmission systems shall only indicate 00 or 11 (EN 300 401 clause 6.4.1)";
 }
 
 // FIG 0/0 without change flags while a reconfiguration was announced (before its CIF): withdrawn
 void FIGAnalyzer::ReconfigurationWithdrawn() {
 	Event& event = OpenEvent("reconf", "Ensemble", "Reconfiguration announced, then withdrawn", 0, 0, false);
 	event.fixed = true;
-	event.judged = false;
 	event.complete = true;
 	event.note = "announced for the CIF with lower count part " + std::to_string(reconf.occurrence) + ", withdrawn " +
 			FormatInterval((reconf.switch_pos - frame_pos) * FRAME_MS) + " before it" + (reconf.note.empty() ? "" : "; " + reconf.note);
+	// not judged - unless announced with change flags no longer allowed
+	std::string legacy = LegacyFlagsNote(reconf.legacy_flags);
+	event.judged = !legacy.empty();
+	if(!legacy.empty()) {
+		event.fixed_verdict = FIGVerdict::FAIL;
+		event.note += "; " + legacy;
+	}
 	reconf = Reconfiguration();
 }
 
@@ -1350,7 +1439,7 @@ void FIGAnalyzer::Reconfigure() {
 		const std::set<uint64_t>& next = reconf.next_entities[id];
 		std::set<uint64_t> current;
 		for(const std::pair<const uint64_t, Entity>& kv : check.entities)
-			if(kv.second.gaps.count && !kv.second.removed && now_ms - kv.second.gaps.last_ms <= NoLongerSignalledLimit(check.nominal_ms))
+			if(kv.second.gaps.count && kv.second.removal == Removal::NONE && now_ms - kv.second.gaps.last_ms <= NoLongerSignalledLimit(check.nominal_ms))
 				current.insert(kv.first);
 		std::pair<std::set<uint64_t>, std::set<uint64_t>>& change = changes[id];
 		// a FIG not sent at all for the next configuration tells nothing about it: no removals - per
@@ -1370,7 +1459,7 @@ void FIGAnalyzer::Reconfigure() {
 		std::set<uint64_t> sids16, sids32, subchids, scids, components;	// removed (components: SId << 16 | SCIdS)
 		for(const char *id : {"0/1", "0/2", "0/3", "0/8p", "0/8d", "0/13", "0/14"}) {
 			for(uint64_t key : changes[id].first) {
-				checks[id].entities[key].removed = true;
+				checks[id].entities[key].removal = Removal::RECONFIGURATION;
 				uint64_t a = key >> 48, b = (key >> 16) & 0xFFFFFFFF, c = key & 0xFFFF;
 				std::string sid = id;
 				if(sid == "0/2")
@@ -1387,7 +1476,7 @@ void FIGAnalyzer::Reconfigure() {
 		auto remove_if = [this](const char *id, std::function<bool(uint64_t a, uint64_t b, uint64_t c)> removed) {
 			for(std::pair<const uint64_t, Entity>& kv : checks[id].entities)
 				if(removed(kv.first >> 48, (kv.first >> 16) & 0xFFFFFFFF, kv.first & 0xFFFF))
-					kv.second.removed = true;
+					kv.second.removal = Removal::RECONFIGURATION;
 		};
 		for(const char *id : {"0/17", "0/18", "0/25"})
 			remove_if(id, [&](uint64_t, uint64_t b, uint64_t) {return sids16.count(b) > 0;});
@@ -1432,6 +1521,11 @@ void FIGAnalyzer::Reconfigure() {
 		event.fixed_verdict = FIGVerdict::FAIL;
 		notes.push_back("only " + FormatInterval((frame_pos - last_switch_pos) * FRAME_MS) +
 				" after the previous one - a configuration shall remain stable for at least 6 s (EN 300 401 clause 6.5)");
+	}
+	std::string legacy = LegacyFlagsNote(reconf.legacy_flags);
+	if(!legacy.empty()) {
+		event.fixed_verdict = FIGVerdict::FAIL;
+		notes.push_back(legacy);
 	}
 	if(!complete)
 		notes.push_back("next configuration not seen long enough (or with data missing) to tell what it removes: left to the usual rule");
@@ -1513,6 +1607,27 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 	const Check& check = checks[check_id];
 	std::pair<std::string, uint64_t> event_key(check_id, key);
 
+	// "The database entry corresponding to the database key is deleted" (TS 103 176 clauses 5.2.5.1,
+	// 5.3.5.1, 5.4.5.1): no longer expected, until it is defined again (FIG 0/6: its activation
+	// state too) - a key only seen in continuations so far is awaited from now on
+	std::vector<std::string> db_checks;
+	if(check_id == "0/6cei")
+		db_checks = {"0/6db", "0/6act"};
+	else if(check_id == "0/21cei")
+		db_checks = {"0/21db"};
+	else if(check_id == "0/24cei")
+		db_checks = {"0/24db"};
+	for(const std::string& db_check : db_checks) {
+		std::map<uint64_t, Entity>& entities = checks[db_check].entities;
+		std::map<uint64_t, Entity>::iterator eit = entities.find(key);
+		if(eit == entities.end())
+			continue;
+		if(eit->second.gaps.count)
+			eit->second.removal = Removal::CEI;
+		else
+			eit->second.wait_from_ms = now_ms;
+	}
+
 	std::map<std::pair<std::string, uint64_t>, Event*>::iterator it = open_cei.find(event_key);
 	Event *event = it != open_cei.end() ? it->second : nullptr;
 
@@ -1542,6 +1657,7 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 
 void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::string& name, uint16_t asw, bool new_flag) {
 	Cluster& cluster = clusters[std::make_pair(fig, key)];
+	cluster.name = name;
 
 	if(asw) {
 		// start of an announcement: the ASw flags become non-zero, or the New flag is set again (a
@@ -1568,8 +1684,9 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 			if(changed)
 				cluster.start_event->note = "ASw flags changed during the announcement (not allowed, TS 103 176 clause 7.2.5)";
 			cluster.end_event = nullptr;
-			// the continuation is measured from scratch for each announcement
-			checks[fig + "c"].entities.erase(key);
+			// the continuation isn't expected during the start burst; a new announcement right after
+			// the previous one (New flag, ASw flags changed) ends the latter's continuation interval
+			SuspendContinuation(fig + "c", key, changed || renewed);
 		}
 		cluster.new_flag = new_flag;
 
@@ -1587,7 +1704,8 @@ void FIGAnalyzer::Announcement(const std::string& fig, uint64_t key, const std::
 				ShortenWindow(*cluster.start_event, "announcement ended after ");
 			cluster.start_event = nullptr;
 			cluster.end_event = &OpenEvent(fig + "e", name, "Announcement end (" + AnnouncementTypeName(cluster.asw) + ")", 2000, 100, false);
-			checks[fig + "c"].entities.erase(key);
+			// the continuation interval ends with the end of the announcement
+			SuspendContinuation(fig + "c", key, true);
 		}
 		if(cluster.end_event && !cluster.end_event->complete)
 			AddToEvent(*cluster.end_event);
@@ -1618,10 +1736,18 @@ void FIGAnalyzer::ShortenWindow(Event& event, const std::string& reason) {
 	event.note = event.note.empty() ? note : event.note + "; " + note;
 }
 
+// the end of an event's window: its last transmission frame (e.g. 52 transmission frames, 4992 ms,
+// after the first repetition for 5 s)
+double FIGAnalyzer::WindowEnd(const Event& event) {
+	return event.t0_ms + std::floor(event.window_ms / TF_MS + 1e-9) * TF_MS;
+}
+
 void FIGAnalyzer::CloseExpiredEvents() {
-	// a burst is judged once its window (plus one nominal interval of grace) is over
+	// a burst is judged once its window is over: a repetition after its last transmission frame
+	// doesn't count in it (a CEI: counted as after the window, see CEI; an announcement start: as
+	// its continuation)
 	for(Event& event : events) {
-		if(event.complete || now_ms < event.t0_ms + event.window_ms + event.nominal_ms)
+		if(event.complete || now_ms <= WindowEnd(event))
 			continue;
 		event.complete = true;
 	}
@@ -1635,10 +1761,17 @@ void FIGAnalyzer::CloseExpiredEvents() {
 			++it;
 	}
 	for(std::pair<const std::pair<std::string, uint64_t>, Cluster>& kv : clusters) {
-		if(kv.second.start_event && kv.second.start_event->complete)
-			kv.second.start_event = nullptr;
-		if(kv.second.end_event && kv.second.end_event->complete)
-			kv.second.end_event = nullptr;
+		Cluster& cluster = kv.second;
+		if(cluster.start_event && cluster.start_event->complete) {
+			// the start burst of an announcement still in progress is over: its continuation is
+			// expected from the burst's last repetition on
+			if(cluster.active && cluster.start_event->gaps.count)
+				ResumeContinuation(kv.first.first + "c", kv.first.second, cluster.name + " (" + AnnouncementTypeName(cluster.asw) + ")",
+						cluster.start_event->gaps.last_ms);
+			cluster.start_event = nullptr;
+		}
+		if(cluster.end_event && cluster.end_event->complete)
+			cluster.end_event = nullptr;
 	}
 }
 
@@ -1663,19 +1796,22 @@ double FIGAnalyzer::NoLongerSignalledLimit(double nominal_ms) {
 // An interval as it counts for the verdict: while a reconfiguration is being prepared, EN 300 401
 // clause 6.1 lets the current configuration be signalled only once over two 96 ms periods (the
 // other one carrying the next configuration) - an MCI interval of 2 transmission frames is then OK.
-double FIGAnalyzer::VerdictGap(double gap_ms, double from_ms, double nominal_ms) const {
-	if(nominal_ms == TF_MS && gap_ms <= 2 * TF_MS && next_config_tf >= 0 && next_config_tf * TF_MS >= from_ms)
+// Not for FIG 0/0 (strict): its position is maintained during a reconfiguration (TS 101 756 annex
+// D.2.1), it has no next configuration to alternate with.
+double FIGAnalyzer::VerdictGap(double gap_ms, double from_ms, const Check& check) const {
+	if(!check.strict && check.nominal_ms == TF_MS && gap_ms <= 2 * TF_MS && next_config_tf >= 0 && next_config_tf * TF_MS >= from_ms)
 		return std::min(gap_ms, TF_MS);
 	return gap_ms;
 }
 
-FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, double nominal_ms) {
+// a strict check has no "one third" tolerance: beyond the nominal interval, Not compliant
+FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, const Check& check) {
 	// nothing to judge yet: only one occurrence so far, and not overdue
-	if(!has_closed_gap && max_gap_ms <= OKLimit(nominal_ms))
+	if(!has_closed_gap && max_gap_ms <= OKLimit(check.nominal_ms))
 		return FIGVerdict::OBSERVING;
-	if(max_gap_ms <= OKLimit(nominal_ms))
+	if(max_gap_ms <= OKLimit(check.nominal_ms))
 		return FIGVerdict::OK;
-	if(max_gap_ms <= DegradedLimit(nominal_ms))
+	if(!check.strict && max_gap_ms <= DegradedLimit(check.nominal_ms))
 		return FIGVerdict::DEGRADED;
 	return FIGVerdict::FAIL;
 }
@@ -1686,9 +1822,7 @@ FIGVerdict FIGAnalyzer::PeriodicVerdict(double max_gap_ms, bool has_closed_gap, 
 double FIGAnalyzer::EventMaxGap(const Event& event) const {
 	if(event.fixed)
 		return 0;
-	// the end of the window: its last transmission frame (e.g. 52 transmission frames, 4992 ms, after
-	// the first repetition for 5 s)
-	double window_end_ms = event.t0_ms + std::floor(event.window_ms / TF_MS + 1e-9) * TF_MS;
+	double window_end_ms = WindowEnd(event);
 	double silence_ms = std::max(0.0, (event.complete ? window_end_ms : std::min(now_ms, window_end_ms)) - event.gaps.last_ms);
 	return std::max(event.gaps.max_gap_ms, silence_ms);
 }
@@ -1810,7 +1944,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 				e.histogram = entity.histogram;
 				bool measurable;
 
-				if(entity.gaps.count == 0) {
+				if(entity.gaps.count == 0 && entity.continuation) {
 					// a database key seen only in continuations: no start of database since the start of
 					// the observation (or the reconfiguration before it was first seen) - judged as the wait
 					// for a first occurrence
@@ -1820,26 +1954,34 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 					e.max_gap_ms = measurable ? wait_ms : 0;
 					if(!measurable)
 						e.unmeasurable++;
-					e.verdict = PeriodicVerdict(e.max_gap_ms, false, check.nominal_ms);
+					e.verdict = PeriodicVerdict(e.max_gap_ms, false, check);
 					e.verdict_60s = e.verdict;
 				} else {
 					// the current interval: beyond NoLongerSignalledLimit() the entity is no longer signalled -
-					// out of the verdicts, its pending interval discarded
-					double current_ms = MeasureGap(entity.gaps.last_ms, now_ms, limit_ms, measurable);
-					bool current_counts = measurable && !temporary;
-					if(entity.removed) {
-						// removed by a reconfiguration: as no longer signalled, right away
+					// out of the verdicts, its pending interval discarded. An announcement continuation
+					// right after its start burst: from the burst's last repetition; between
+					// announcements: none
+					bool anchored = entity.anchor_ms >= 0;
+					double last_ms = anchored ? entity.anchor_ms : entity.gaps.last_ms;
+					e.since_last_ms = entity.gaps.count || anchored ? now_ms - last_ms : 0;
+					double current_ms = MeasureGap(last_ms, now_ms, limit_ms, measurable);
+					bool current_counts = measurable && !temporary && (entity.gaps.count || anchored);
+					if(entity.removal != Removal::NONE) {
+						// removed by a reconfiguration, deleted by a CEI: as no longer signalled, right away
 						e.no_longer_signalled = true;
-						e.state = "removed by the reconfiguration";
+						e.state = entity.removal == Removal::RECONFIGURATION ? "removed by the reconfiguration" : "deleted by a CEI";
+						current_counts = false;
+					} else if(entity.suspended) {
+						e.state = "no announcement in progress";
 						current_counts = false;
 					} else if(!measurable) {
 						e.unmeasurable++;
-					} else if(current_ms > NoLongerSignalledLimit(check.nominal_ms)) {
+					} else if(current_ms > NoLongerSignalledLimit(check.nominal_ms) && !check.announcement) {
 						e.no_longer_signalled = true;
 						e.state = "no longer signalled";
 						current_counts = false;
 					}
-					double current_verdict_ms = current_counts ? VerdictGap(current_ms, entity.gaps.last_ms, check.nominal_ms) : 0;
+					double current_verdict_ms = current_counts ? VerdictGap(current_ms, last_ms, check) : 0;
 					if(current_counts)
 						e.max_gap_ms = std::max(e.max_gap_ms, current_ms);
 
@@ -1858,7 +2000,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 							verdict_gap_ms = std::max(verdict_gap_ms, first_ms);
 						}
 					}
-					e.verdict = PeriodicVerdict(verdict_gap_ms, entity.gaps.count > 1, check.nominal_ms);
+					e.verdict = PeriodicVerdict(verdict_gap_ms, entity.gaps.count > 1 || entity.gaps.gaps > 0, check);
 
 					// last 60 s: the intervals ended in the last 60 s (for the databases: the last one
 					// ended) and the current one
@@ -1873,7 +2015,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 								if(interval.first >= now_ms - LAST_MS)
 									recent_ms = std::max(recent_ms, interval.second);
 						}
-						e.verdict_60s = PeriodicVerdict(std::max({recent_ms, current_verdict_ms, 0.0}), recent_ms >= 0, check.nominal_ms);
+						e.verdict_60s = PeriodicVerdict(std::max({recent_ms, current_verdict_ms, 0.0}), recent_ms >= 0, check);
 					}
 				}
 

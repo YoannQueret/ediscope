@@ -26,7 +26,7 @@
 
 // --- EDIToETI -----------------------------------------------------------------
 // Converts one EDI AF packet carrying a DAB ETI(LI) frame (ETSI TS 102 693: a "deti" TAG item
-// plus one "est<n>" TAG item per sub-channel) into the equivalent ETI(NI) frame (ETSI EN 300 799:
+// plus one "est<n>" TAG item per sub-channel) into the equivalent ETI(NI) frame (ETS 300 799:
 // SYNC, frame characterization, stream characterization, end of header, main stream - FIC and
 // sub-channels -, end of frame, time stamp, padded to 6144 bytes)
 class EDIToETI {

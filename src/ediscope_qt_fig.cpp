@@ -24,7 +24,9 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QPainter>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QToolButton>
 #include <QSplitter>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -221,6 +223,11 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 		Refresh();
 	});
 	header->addWidget(reset_button);
+	QToolButton *standards_button = new QToolButton(this);
+	standards_button->setText("ⓘ");
+	standards_button->setToolTip("The standards followed by the analysis, and their versions");
+	connect(standards_button, &QToolButton::clicked, this, &EDIScopeQtFIGWindow::ShowStandards);
+	header->addWidget(standards_button);
 	layout->addLayout(header);
 
 	capacity_label = new QLabel(this);
@@ -235,7 +242,7 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	QSplitter *splitter = new QSplitter(Qt::Vertical, tabs);
 	splitter->setChildrenCollapsible(false);
 
-	checks_view = CreateTable({"FIG", "Usage", "ETSI TS 103 176 requirement", "Measured", "Worst interval", "Since start", "Last 60 s"}, splitter);
+	checks_view = CreateTable({"FIG", "Usage", "Requirement (ETSI)", "Measured", "Worst interval", "Since start", "Last 60 s"}, splitter);
 	SetVerdictHeaderTips(checks_view, 5);
 	checks_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	checks_view->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -511,8 +518,9 @@ void EDIScopeQtFIGWindow::Refresh() {
 		capacity = "the repetition rates can be expected to be about half of the nominal rates, declining towards one third (around 60 components)";
 	else
 		capacity = "the repetition rates can be expected to be about one third of the nominal rates - the minimum allowed";
-	capacity_label->setText("ETSI TS 103 176 V2.6.1 clause 4 and table 1. Intervals in whole 96 ms transmission frames. Verdicts: ✓ at the nominal rate, "
-			"~ slower but not below one third of it (the minimum allowed), ✗ below. With " + QString::number(snapshot.components) + " service components, " + capacity + ".");
+	capacity_label->setText("ETSI TS 103 176 V2.6.1 clause 4 and table 1, ETSI EN 300 401 V2.2.1 (see ⓘ). Intervals in whole 96 ms transmission frames. Verdicts: "
+			"✓ at the nominal rate, ~ slower but not below one third of it (the minimum allowed; none for FIG 0/0), ✗ below. With " +
+			QString::number(snapshot.components) + " service components, " + capacity + ".");
 
 	// --- checks ---
 	checks_view->setRowCount((int) snapshot.checks.size());
@@ -595,6 +603,31 @@ void EDIScopeQtFIGWindow::RefreshAnomalies() {
 	}
 	anomalies_view->blockSignals(false);
 	FitColumns(anomalies_view);
+}
+
+// the standards the analysis follows (doc/fig-analysis.md section 1)
+void EDIScopeQtFIGWindow::ShowStandards() {
+	QMessageBox box(this);
+	box.setWindowTitle("FIG Analysis - standards");
+	box.setIcon(QMessageBox::Information);
+	box.setTextFormat(Qt::RichText);
+	box.setText("<b>Standards followed by the FIG analysis</b>");
+	box.setInformativeText(
+			"<table cellspacing=\"4\">"
+			"<tr><td><b>ETSI EN&nbsp;300&nbsp;401 V2.2.1</b> (2026-06)</td><td>DAB system: FIB and FIG structure, transmission frames (clauses 5.1, 5.2), "
+			"MCI every 96 ms, also during a reconfiguration (6.1), FIG 0/0 position and change flags (6.4.1), multiplex reconfiguration (6.5), "
+			"syntax of each FIG (6, 8)</td></tr>"
+			"<tr><td><b>ETSI TS&nbsp;103&nbsp;176 V2.6.1</b> (2026-07)</td><td>Rules of implementation of the service information: nominal repetition "
+			"rates and their \"one third\" minimum (clause 4, table 1), databases and CEI (5), announcements (7)</td></tr>"
+			"<tr><td><b>ETSI TS&nbsp;101&nbsp;756 V2.5.1</b> (2025-06)</td><td>Registered tables; FIC coding rules (annex D)</td></tr>"
+			"<tr><td><b>ETSI TS&nbsp;102&nbsp;693 V1.1.2</b> (2009-11)</td><td>EDI: <i>deti</i> TAG item, frame counter (DLFC)</td></tr>"
+			"<tr><td><b>ETS&nbsp;300&nbsp;799</b> (1997-09)</td><td>ETI: frame characterization (FCT, FP)</td></tr>"
+			"</table><br>"
+			"A repetition rate is read as the longest interval allowed between two occurrences of each entity (any window that long holds at "
+			"least one), in whole 96 ms transmission frames. The rules and their interpretations: "
+			"<a href=\"https://github.com/YoannQueret/ediscope/blob/master/doc/fig-analysis.md\">doc/fig-analysis.md</a>");
+	box.setTextInteractionFlags(Qt::TextBrowserInteraction);
+	box.exec();
 }
 
 void EDIScopeQtFIGWindow::RefreshDetail() {

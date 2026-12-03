@@ -34,7 +34,7 @@
 
 
 // --- EDIScopeQtAnnouncementsWindow -----------------------------------------------------------------
-// floating window analysing the announcements (ETSI EN 300 401 V2.1.1 clause 8.1.6): the clusters
+// floating window analysing the announcements (ETSI EN 300 401 V2.2.1 clause 8.1.6): the clusters
 // and their current state (FIG 0/19, 0/26), which service may be interrupted by what (FIG 0/18,
 // 0/25), the history of every announcement and the consistency checks of the signalling. It is
 // fed all the time (not only while visible), so the history and the checks cover the whole

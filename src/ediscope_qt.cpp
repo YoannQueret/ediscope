@@ -2475,8 +2475,11 @@ void EDIScopeQt::ShowAbout() {
 	QMessageBox::about(this, "About EDIScope",
 			"<b>EDIScope " + QString(EDISCOPE_VERSION).toHtmlEscaped() + "</b><br>"
 			"DAB+/EDI diagnostic player<br><br>"
+			"AAC decoder: " + QString::fromStdString(AACDecoder::LibraryDescription()).toHtmlEscaped() + "<br><br>"
 			"<a href=\"https://github.com/YoannQueret/ediscope\">github.com/YoannQueret/ediscope</a><br><br>"
-			"Copyright (C) 2025-2026 Yoann Queret<br><br>"
+			"Copyright (C) 2025-2026 Yoann Queret<br>"
+			"Based on DABlin, Copyright (C) 2015-2024 Stefan Pöschel<br>"
+			"<a href=\"https://github.com/Opendigitalradio/dablin\">github.com/Opendigitalradio/dablin</a><br><br>"
 			"This program is free software: you can redistribute it and/or modify it under the terms of the "
 			"GNU General Public License as published by the Free Software Foundation, either version 3 of the "
 			"License, or (at your option) any later version.<br><br>"

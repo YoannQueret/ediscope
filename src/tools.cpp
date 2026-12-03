@@ -247,7 +247,27 @@ std::string CharsetTools::ConvertStringIconvToUTF8(const std::vector<uint8_t>& c
 }
 
 std::string CharsetTools::ConvertTextToUTF8(const uint8_t *data, size_t len, int charset, bool mot, std::string* charset_name) {
-	// remove undesired chars
+	// UTF-16 BE (DAB only, ETSI TS 101 756 table 1): the undesired characters are 16-bit code units
+	// (U+0000, U+000A, U+000B, U+001F) - removing bytes would break every other character
+	if(charset == 0b0110 && !mot) {
+		std::vector<uint8_t> cleaned_data;
+		for(size_t i = 0; i + 1 < len; i += 2) {
+			uint16_t unit = data[i] << 8 | data[i + 1];
+			if(unit == 0x0000 || unit == 0x000A || unit == 0x000B || unit == 0x001F)
+				continue;
+			cleaned_data.push_back(data[i]);
+			cleaned_data.push_back(data[i + 1]);
+		}
+		if(cleaned_data.empty()) {
+			if(charset_name)
+				*charset_name = "UTF-16BE";
+			return "";
+		}
+		return ConvertStringIconvToUTF8(cleaned_data, charset_name, "UTF-16BE");
+	}
+
+	// remove undesired chars (EBU Latin, ISO/IEC 8859-1 and UTF-8 alike: in UTF-8, bytes below 0x80
+	// are never part of a multi-byte sequence)
 	std::vector<uint8_t> cleaned_data;
 	for(size_t i = 0; i < len; i++) {
 		switch(data[i]) {
@@ -273,8 +293,6 @@ std::string CharsetTools::ConvertTextToUTF8(const uint8_t *data, size_t len, int
 	}
 	if(charset == 0b0100 && mot)	// ISO/IEC-8859-1 (MOT only)
 		return ConvertStringIconvToUTF8(cleaned_data, charset_name, "ISO-8859-1");
-	if(charset == 0b0110 && !mot)	// UCS-2 BE (DAB only)
-		return ConvertStringIconvToUTF8(cleaned_data, charset_name, "UCS-2BE");
 	if(charset == 0b1111) {			// UTF-8
 		if(charset_name)
 			*charset_name = "UTF-8";
