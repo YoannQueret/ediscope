@@ -390,7 +390,7 @@ consecutive 96ms periods (...) For the MCI signalled at the slower rate, that is
 the one second repetition period" (EN 300 401 clause 6.1). While a reconfiguration is announced,
 each MCI entity with C/N = 1 (FIG 0/1, 0/2, 0/3, 0/7, 0/14) is judged with a nominal interval of
 192 ms, FIG 0/8 and 0/13 with 1 s (FIG 0/8 for all components, as for the current configuration,
-9.2) - with the "one third" rule (7.2). At the switch, or when the announcement is withdrawn, the
+9.2) - with the "one third" rule (7.2, 9.7). At the switch, or when the announcement is withdrawn, the
 last interval of each ends; between reconfigurations they aren't expected (state "no
 reconfiguration announced"), and the next announcement judges them again from their next interval.
 The first interval of an announcement (from its start to the first next-configuration MCI) isn't
@@ -719,6 +719,24 @@ A finding on a recommendation ("should": the database entry within 10 s, FIG 0/8
 same CIF) is Degraded, not Not compliant - the requirement isn't met, but it isn't mandatory. The
 lead time of a reconfiguration is the exception: "although a shorter period is permissible" makes
 a shorter one allowed, only pointed out in the note of the event (5.4).
+
+### 9.7 Next configuration: the "one third" rule kept
+
+EN 300 401 clause 6.1 words the next configuration without "normally": "the MCI that describes the
+next configuration (see clause 6.5) shall be signalled within two consecutive 96ms periods"; TS
+103 176 clause 4 has "normally signalled in 192 ms", and its "one third" minimum applies to "the
+nominal rates defined in ETSI EN 300 401". As for the current configuration (9.1), the lenient
+reading is kept: the MCI of the next configuration is OK up to 192 ms, Degraded up to 576 ms, Not
+compliant beyond; its FIG 0/8 and 0/13, OK up to 1 s, Degraded up to 3 s (5.4). Only FIG 0/0 and
+FIG 0/7 are judged strictly (9.5), their positions being required "even when repetition rates are
+lowered".
+
+### 9.8 "MCI next" in the FIG column
+
+The two checks of the next configuration (5.4) each cover several FIGs (FIG 0/1, 0/2, 0/3, 0/7,
+0/14; FIG 0/8 and 0/13): their FIG column reads "MCI next", and their entities name their FIG (e.g.
+"FIG 0/1 SubChId 3"). Their verdicts aren't carried over to the rows of the FIGs tab, which give
+the verdicts of the current configuration's checks.
 
 ## 10. Not covered
 
