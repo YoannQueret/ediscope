@@ -259,6 +259,7 @@ std::string FIGAnalyzer::FIGDescription(int type, int ext) {
 		case 10: return "Date and time";
 		case 13: return "User application information";
 		case 14: return "FEC sub-channel organization";
+		case 15: return "EWS information";
 		case 17: return "Programme Type";
 		case 18: return "Announcement support";
 		case 19: return "Announcement switching";
@@ -277,8 +278,8 @@ std::string FIGAnalyzer::FIGDescription(int type, int ext) {
 		case 5: return "Data service " + extended + "label";
 		case 6: return "X-PAD user application " + extended + "label";
 		}
-	} else if(type == 5) {
-		return "FIC data channel (FIDC)";
+	} else if(type >= 3 && type <= 5) {
+		return "Reserved";
 	} else if(type == 6) {
 		return "Conditional access";
 	}
@@ -1007,12 +1008,14 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				Occurrence("0/5", Key(2, scid), "SCId " + std::to_string(scid));
 				offset += 3;
 			} else {
-				// short form: SubChId or FIDCId
+				// short form: SubChId - its Rfu bit (b6, the MSC/FIC flag of EN 300 401 V1, for a FIDCId)
+				// "reserved for future use of the SubChId field": set, it is a feature not known here
 				if(!fits(offset, 2))
 					break;
-				bool msc_fic = data[offset] & 0x40;
+				bool rfu = data[offset] & 0x40;
 				int id = data[offset] & 0x3F;
-				Occurrence("0/5", Key(msc_fic, id), (msc_fic ? "FIDCId " : "SubChId ") + std::to_string(id));
+				if(!rfu)
+					Occurrence("0/5", Key(0, id), "SubChId " + std::to_string(id));
 				offset += 2;
 			}
 		}
@@ -1431,6 +1434,10 @@ void FIGAnalyzer::ReconfigurationWithdrawn() {
 // missing data; else the usual rule applies (no longer signalled, 7.3).
 void FIGAnalyzer::Reconfigure() {
 	bool complete = reconf.next_first_ms >= 0 && now_ms - reconf.next_first_ms >= 2000 && !MissingBetween(reconf.next_first_ms, now_ms);
+	// FIG 0/8 and 0/13 of the next configuration are signalled once per second - and still within the
+	// "one third" minimum every 3 s: complete for them only when seen for longer than that
+	bool complete_slow = complete && now_ms - reconf.next_first_ms > DegradedLimit(1000);
+	auto slow_check = [](const std::string& id) {return id == "0/8p" || id == "0/8d" || id == "0/13";};
 
 	// per MCI check: entities removed / added
 	std::map<std::string, std::pair<std::set<uint64_t>, std::set<uint64_t>>> changes;	// check -> (removed, added)
@@ -1458,6 +1465,8 @@ void FIGAnalyzer::Reconfigure() {
 	if(complete) {
 		std::set<uint64_t> sids16, sids32, subchids, scids, components;	// removed (components: SId << 16 | SCIdS)
 		for(const char *id : {"0/1", "0/2", "0/3", "0/8p", "0/8d", "0/13", "0/14"}) {
+			if(slow_check(id) && !complete_slow)
+				continue;
 			for(uint64_t key : changes[id].first) {
 				checks[id].entities[key].removal = Removal::RECONFIGURATION;
 				uint64_t a = key >> 48, b = (key >> 16) & 0xFFFFFFFF, c = key & 0xFFFF;
@@ -1504,7 +1513,9 @@ void FIGAnalyzer::Reconfigure() {
 		}
 		return std::string(what) + " +" + std::to_string(added) + " -" + std::to_string(removed);
 	};
-	std::string cif = frame_index >= 0 && frame_modulus == 5000 ? std::to_string(frame_index) : "lower part " + std::to_string(reconf.occurrence);
+	// the switch CIF itself (the frame processed now may come later, after lost frames)
+	std::string cif = frame_index >= 0 && frame_modulus == 5000 ?
+			std::to_string(((frame_index - (frame_pos - reconf.switch_pos)) % 5000 + 5000) % 5000) : "lower part " + std::to_string(reconf.occurrence);
 	Event& event = OpenEvent("reconf", "Ensemble", "Reconfiguration at CIF count " + cif + ": " + count({"0/2"}, "services") + ", " +
 			count({"0/1"}, "sub-channels") + ", " + count({"0/8p", "0/8d"}, "components"), 1000, 0, false);
 	event.fixed = true;
@@ -1517,9 +1528,9 @@ void FIGAnalyzer::Reconfigure() {
 		notes.push_back("announced " + FormatInterval(lead_ms) + " in advance" +
 				(lead_ms < 5000 ? " - less than the recommended 6 s (EN 300 401 clause 6.5)" : ""));
 	}
-	if(last_switch_pos >= 0 && frame_pos - last_switch_pos < 250) {
+	if(last_switch_pos >= 0 && reconf.switch_pos - last_switch_pos < 250) {
 		event.fixed_verdict = FIGVerdict::FAIL;
-		notes.push_back("only " + FormatInterval((frame_pos - last_switch_pos) * FRAME_MS) +
+		notes.push_back("only " + FormatInterval((reconf.switch_pos - last_switch_pos) * FRAME_MS) +
 				" after the previous one - a configuration shall remain stable for at least 6 s (EN 300 401 clause 6.5)");
 	}
 	std::string legacy = LegacyFlagsNote(reconf.legacy_flags);
@@ -1529,13 +1540,15 @@ void FIGAnalyzer::Reconfigure() {
 	}
 	if(!complete)
 		notes.push_back("next configuration not seen long enough (or with data missing) to tell what it removes: left to the usual rule");
+	else if(!complete_slow)
+		notes.push_back("next configuration's FIG 0/8 and 0/13 not seen long enough (3 s) to tell what they remove: left to the usual rule");
 	if(!reconf.note.empty())
 		notes.push_back(reconf.note);
 	for(const std::string& note : notes)
 		event.note += (event.note.empty() ? "" : "; ") + note;
 	reconf_event = &event;
 
-	last_switch_pos = frame_pos;
+	last_switch_pos = reconf.switch_pos;
 	if(first_switch_ms < 0)
 		first_switch_ms = now_ms;
 	last_switch_ms = now_ms;

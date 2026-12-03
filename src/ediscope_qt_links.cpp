@@ -233,8 +233,11 @@ std::string EDIScopeQtLinksWindow::FormatMemberId(const FIC_LINKED_SERVICE& memb
 		return "SId " + StringTools::IntToHex((int) member.id, 8).substr(2);
 	case FIC_LINKED_SERVICE::RDS_PI:
 		return "PI " + StringTools::IntToHex((int) member.id, 4).substr(2);
-	case FIC_LINKED_SERVICE::DAB_SID:
 	case FIC_LINKED_SERVICE::DRM_AMSS_ID:
+		// 24 bits - or, in a national set, only its 2 least significant bytes
+		return member.id_lsb_only ? "DRM/AMSS Id ..." + StringTools::IntToHex((int) member.id, 4).substr(2) :
+				"DRM/AMSS Id " + StringTools::IntToHex((int) member.id, 6).substr(2);
+	case FIC_LINKED_SERVICE::DAB_SID:
 	default:
 		return "SId " + StringTools::IntToHex((int) member.id, 4).substr(2);
 	}
@@ -493,8 +496,15 @@ void EDIScopeQtLinksWindow::RebuildFrequenciesTab() {
 			id_str = "EId " + StringTools::IntToHex((int) info.id, 4).substr(2);
 		else if(info.range == FIC_FREQUENCY_INFO::FM_RDS)
 			id_str = "PI " + StringTools::IntToHex((int) info.id, 4).substr(2);
-		else
-			id_str = "SId " + StringTools::IntToHex((int) info.id, 4).substr(2);
+		else {
+			// DRM/AMSS: the Id field is the 2 least significant bytes of the Service Identifier, each
+			// frequency carrying its most significant byte (Id field 2)
+			bool same_msb = !info.other_freqs.empty();
+			for(const FIC_FI_OTHER_FREQ& f : info.other_freqs)
+				same_msb &= f.id_msb == info.other_freqs.front().id_msb;
+			id_str = same_msb ? "Id " + StringTools::IntToHex(info.other_freqs.front().id_msb << 16 | info.id, 6).substr(2) :
+					"Id ..." + StringTools::IntToHex((int) info.id, 4).substr(2);
+		}
 
 		bool is_this_tuned_ensemble = !info.other_ensemble && info.range == FIC_FREQUENCY_INFO::DAB_ENSEMBLE && (int) info.id == ensemble_eid;
 

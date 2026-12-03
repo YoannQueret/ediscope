@@ -836,8 +836,7 @@ std::string EDIScopeQt::ServiceDetailCellText(const LISTED_SERVICE& service, int
 			text = (!service.IsPrimary() ? "» " : "") + text + (service.IsPrimary() ? " »" : "");
 		break; }
 	case EDIScopeQtServicesModel::COL_SHORT_LABEL: {
-		std::string label = FICDecoder::ConvertLabelToUTF8(service.label, nullptr);
-		text = FICDecoder::DeriveShortLabelUTF8(label, service.label.short_label_mask);
+		text = FICDecoder::ShortLabelUTF8(service.label);
 		break; }
 	case EDIScopeQtServicesModel::COL_CUS:	// first-last CU used, then the number of CUs
 		if(!service.subchannel.IsNone() && !service.subchannel.pl.empty())
@@ -1193,7 +1192,7 @@ void EDIScopeQt::UpdateEnsembleDisplay() {
 
 	std::string charset_name;
 	std::string label_plain = FICDecoder::ConvertLabelToUTF8(ensemble.label, &charset_name);
-	std::string short_label_plain = FICDecoder::DeriveShortLabelUTF8(label_plain, ensemble.label.short_label_mask);
+	std::string short_label_plain = FICDecoder::ShortLabelUTF8(ensemble.label);
 	QString eid = QString::fromStdString(StringTools::IntToHex(ensemble.eid, 4).substr(2));
 
 	std::string tooltip_text =
@@ -2041,7 +2040,7 @@ QString EDIScopeQt::EnsembleInfoText(QString *ensemble_label) {
 		*ensemble_label = QString::fromStdString(label);
 	section("Ensemble");
 	row("Label", QString::fromStdString(label));
-	row("Short label", QString::fromStdString(FICDecoder::DeriveShortLabelUTF8(label, ensemble.label.short_label_mask)));
+	row("Short label", QString::fromStdString(FICDecoder::ShortLabelUTF8(ensemble.label)));
 	row("Label charset", QString::fromStdString(charset_name));
 	row("EId", QString::fromStdString(StringTools::IntToHex(ensemble.eid, 4).substr(2)));
 	if(ensemble.ecc != FIC_ENSEMBLE::ecc_none) {

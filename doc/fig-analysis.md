@@ -215,7 +215,7 @@ once.
 | MCI, per programme service component | 0/8 (P/D = 0) | SId + SCIdS | 1 s | at least every 1 s (see 9.2) |
 | MCI, per data service component | 0/8 (P/D = 1) | SId + SCIdS | 1 s | at least every 1 s |
 | MCI, user applications per component | 0/13 | P/D + SId + SCIdS | 1 s | at least every 1 s |
-| SI, language per component | 0/5 | SubChId, FIDCId or SCId | 1 s | once per second |
+| SI, language per component | 0/5 | SubChId (short form) or SCId (long form) | 1 s | once per second |
 | SI, country, LTO and international table | 0/9 | the ensemble | 1 s | once per second |
 | SI, date and time | 0/10 | the ensemble | 1 s | once per second |
 | SI, programme type per service | 0/17 | SId | 1 s | once per second |
@@ -255,6 +255,9 @@ Notes:
 - **EN 300 401 V1:** a few bits reserved in V2 had a meaning in V1: the 5-bit number of clusters
   of FIG 0/18 (3 bits after 5 Rfa bits in V2), the Region flag of FIG 0/19, the L and CC flags of
   FIG 0/17. They are read as in V1, which is right for both versions since V2 sets them to zero.
+  The short form of FIG 0/5 is the exception: its bit b6, the MSC/FIC flag of V1 (a FIDCId), is
+  "reserved for future use of the SubChId field" in V2.2.1 - a field with it set is a feature not
+  known here, and is not counted.
 
 ### 5.2 Databases: FIG 0/6, 0/21, 0/24
 
@@ -329,7 +332,9 @@ signals the removal itself (temporary signalling, 5.1), nor the databases (their
 signalled by CEI, 5.2). The removals are only told:
 
 - if the next configuration was seen for at least 2 s (its MCI is sent at least every 192 ms
-  during a reconfiguration, FIG 0/8 and 0/13 every second) with no missing data (3.3);
+  during a reconfiguration) with no missing data (3.3) - and for FIG 0/8 and 0/13, sent once per
+  second and still within the "one third" minimum every 3 s, for more than 3 s (3072 ms): seen for
+  less, the removals they would tell are left to the usual rule, and the note of the event says so;
 - for the FIGs, and their P/D variant (16-bit or 32-bit SIds, in separate FIGs), seen at all with
   C/N = 1: a FIG not sent for the next configuration tells nothing about it.
 
@@ -338,8 +343,9 @@ again is judged again from its next interval; for an MCI entity seen again withi
 switch, the next configuration wasn't applied as announced (see below).
 
 Each reconfiguration is an event (check "Multiplex reconfiguration", FIG 0/0, in the Events tab):
-the CIF count of the switch, the services, sub-channels and components added and removed (from
-the MCI of the next configuration), and in its note:
+the CIF count of the switch (that of the announced CIF itself, even if the frame where the switch is
+processed comes later, after lost frames), the services, sub-channels and components added and
+removed (from the MCI of the next configuration), and in its note:
 
 - how long in advance it was announced. It "should be signalled from six seconds in advance,
   although a shorter period is permissible": only less than 5 s is pointed out, as less than the
@@ -350,8 +356,8 @@ the MCI of the next configuration), and in its note:
 
 Its verdict is OK, or Not compliant if:
 
-- it comes less than 6 s (250 CIFs) after the previous one: "a multiplex configuration shall
-  remain stable for at least six seconds";
+- it comes less than 6 s (250 CIFs) after the previous one, from switch CIF to switch CIF: "a
+  multiplex configuration shall remain stable for at least six seconds";
 - it was announced with change flags "01" or "10" (see above);
 - an MCI entity of the old configuration only is still signalled (C/N = 0) within 1 s of the
   switch: the next configuration wasn't applied at the announced CIF.

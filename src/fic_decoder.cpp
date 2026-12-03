@@ -19,6 +19,7 @@
 #include "fic_decoder.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 
 // --- FICDecoder -----------------------------------------------------------------
@@ -50,6 +51,7 @@ void FICDecoder::Reset() {
 	service_linking_sets.clear();
 	frequency_infos.clear();
 	oe_services.clear();
+	fig2_assemblies.clear();
 	oe_announcement_supports.clear();
 	oe_asw_clusters.clear();
 	utc_dt = FIC_DAB_DT();
@@ -90,6 +92,9 @@ void FICDecoder::ProcessFIB(const uint8_t *data) {
 			break;
 		case 1:
 			ProcessFIG1(data + offset, len);
+			break;
+		case 2:
+			ProcessFIG2(data + offset, len);
 			break;
 //		default:
 //			fprintf(stderr, "FICDecoder: received unsupported FIG %d with %zu bytes\n", type, len);
@@ -843,7 +848,14 @@ void FICDecoder::ProcessFIG0_17(const uint8_t *data, size_t len) {
 			offset++;
 
 		FIC_SERVICE& service = GetService(sid);
+		// "At any one time, the PTy shall be either Static or Dynamic; there shall be only one PTy per
+		// service" (EN 300 401 clause 8.1.5): the other one no longer applies
+		int& other_pty = sd ? service.pty_static : service.pty_dynamic;
+		bool other_cleared = other_pty != FIC_SERVICE::pty_none;
+		other_pty = FIC_SERVICE::pty_none;
 		int& current_pty = sd ? service.pty_dynamic : service.pty_static;
+		if(other_cleared && current_pty == pty)
+			UpdateService(service);
 		if(current_pty != pty) {
 			// suppress message, if dynamic FIC messages disabled and dynamic PTY not initally be set
 			bool show_msg = !(disable_dyn_msgs && sd && current_pty != FIC_SERVICE::pty_none);
@@ -851,10 +863,11 @@ void FICDecoder::ProcessFIG0_17(const uint8_t *data, size_t len) {
 			current_pty = pty;
 
 			if(show_msg) {
-				// assuming international table ID 0x01 here!
+				// the ensemble's international table (FIG 0/9), the RDS one (0x01) until known
+				int table = ensemble.inter_table_id != FIC_ENSEMBLE::inter_table_id_none ? ensemble.inter_table_id : 0x01;
 				fprintf(stderr, "FICDecoder: SId 0x%04X: programme type (%s): '%s'\n",
-						sid, sd ? "dynamic" : "static", ConvertPTYToString(pty, 0x01).c_str());
-				Log("SId " + StringTools::IntToHex(sid, 4) + ": programme type (" + (sd ? "dynamic" : "static") + "): '" + ConvertPTYToString(pty, 0x01) + "'");
+						sid, sd ? "dynamic" : "static", ConvertPTYToString(pty, table).c_str());
+				Log("SId " + StringTools::IntToHex(sid, 4) + ": programme type (" + (sd ? "dynamic" : "static") + "): '" + ConvertPTYToString(pty, table) + "'");
 			}
 
 			UpdateService(service);
@@ -1127,14 +1140,23 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 
 				if(is_key_entry) {
 					new_set.key_service_sid = id16;
-				} else {
+				} else if(idlq != 2) {	// "10": reserved for future use - not known here
 					FIC_LINKED_SERVICE entry;
 					entry.id = id16;
 					entry.ecc = ecc;
 					switch(idlq) {
 					case 0: entry.type = FIC_LINKED_SERVICE::DAB_SID; break;
 					case 1: entry.type = FIC_LINKED_SERVICE::RDS_PI; break;
-					default: entry.type = FIC_LINKED_SERVICE::DRM_AMSS_ID; break;	// "11" (and reserved "10")
+					default:
+						// "11": the Id field carries the two least significant bytes of the DRM/AMSS Service
+						// Identifier, the ECC field (international sets only) its most significant byte
+						entry.type = FIC_LINKED_SERVICE::DRM_AMSS_ID;
+						entry.ecc = FIC_LINKED_SERVICE::ecc_none;
+						if(ecc != FIC_LINKED_SERVICE::ecc_none)
+							entry.id = (uint32_t) ecc << 16 | id16;
+						else
+							entry.id_lsb_only = true;
+						break;
 					}
 					new_set.members.push_back(entry);
 				}
@@ -1146,10 +1168,11 @@ void FICDecoder::ProcessFIG0_6(const uint8_t *data, size_t len, bool pd, bool fi
 
 				if(is_key_entry) {
 					new_set.key_service_sid = id32;
-				} else {
+				} else if(idlq != 2) {	// "10": reserved for future use - not known here
+					// "11": a DRM Service Identifier in the three least significant bytes
 					FIC_LINKED_SERVICE entry;
-					entry.type = FIC_LINKED_SERVICE::DATA_SID;
-					entry.id = id32;
+					entry.type = idlq == 3 ? FIC_LINKED_SERVICE::DRM_AMSS_ID : FIC_LINKED_SERVICE::DATA_SID;
+					entry.id = idlq == 3 ? id32 & 0xFFFFFF : id32;
 					new_set.members.push_back(entry);
 				}
 			}
@@ -1457,12 +1480,114 @@ void FICDecoder::ProcessFIG1(const uint8_t *data, size_t len) {
 	}
 }
 
-void FICDecoder::ProcessFIG1_0(uint16_t eid, const FIC_LABEL& label) {
+void FICDecoder::ProcessFIG2(const uint8_t *data, size_t len) {
+	// FIG 2 - extended labels (ETSI EN 300 401 V2.2.1 clause 5.2.2.3): up to 16 characters, up to 32
+	// bytes, UTF-8 or UTF-16, in one or two segments
+	if(len < 1)
+		return;
+	bool toggle = data[0] & 0x80;
+	int segment = (data[0] >> 4) & 0x07;
+	bool ver = data[0] & 0x08;
+	int extension = data[0] & 0x07;
+	data++;
+	len--;
+
+	// "Receivers shall check the Ver flag. They are only required to decode the FIG type 2 label when
+	// the Ver flag is set to 1" - Version 1 is deprecated
+	if(!ver)
+		return;
+
+	// the identifier: as for FIG 1 - ensemble, programme service, programme service component
+	size_t len_id;
+	switch(extension) {
+	case 0:
+	case 1:
+		len_id = 2;
+		break;
+	case 4:
+		if(len < 1 || (data[0] & 0x80))	// programme services only (P/D = 0)
+			return;
+		len_id = 3;
+		break;
+	default:
+		return;
+	}
+	if(len <= len_id)
+		return;
+	uint16_t id = extension == 4 ? data[1] << 8 | data[2] : data[0] << 8 | data[1];
+	int scids = extension == 4 ? data[0] & 0x0F : 0;
+
+	// reassembly: a new label when the toggle flag changes
+	FIG2_ASSEMBLY& assembly = fig2_assemblies[(int64_t) extension << 32 | scids << 16 | id];
+	if(assembly.received && assembly.toggle != toggle)
+		assembly = FIG2_ASSEMBLY();
+	assembly.toggle = toggle;
+
+	const uint8_t *segment_data = data + len_id;
+	size_t segment_len = len - len_id;
+	if(segment == 0) {
+		// the extended label data field starts with the encoding flag, segment count and text
+		// control (no character flag field with Ver = 1)
+		assembly.utf16 = segment_data[0] & 0x80;
+		assembly.count = (segment_data[0] >> 4) & 0x07;
+		segment_data++;
+		segment_len--;
+	}
+	assembly.segments[segment].assign(segment_data, segment_data + segment_len);
+	assembly.received |= 1 << segment;
+
+	if(assembly.count < 0 || assembly.received != (1 << (assembly.count + 1)) - 1)
+		return;
+	FIC_LABEL label;
+	label.ext_utf16 = assembly.utf16;
+	for(int i = 0; i <= assembly.count; i++)
+		label.ext.insert(label.ext.end(), assembly.segments[i].begin(), assembly.segments[i].end());
+	UpdateLabel(extension, id, scids, label);
+}
+
+// a complete FIG 2 label: the FIG 2 part of the label, its FIG 1 part (if any) kept
+void FICDecoder::UpdateLabel(int extension, uint16_t id, int scids, const FIC_LABEL& fig2_label) {
+	FIC_LABEL *label;
+	FIC_SERVICE *service = nullptr;
+	if(extension == 0) {
+		label = &ensemble.label;
+	} else {
+		service = &GetService(id);
+		label = extension == 1 ? &service->label : &service->comp_labels[scids];
+	}
+	if(label->ext == fig2_label.ext && label->ext_utf16 == fig2_label.ext_utf16)
+		return;
+	label->ext = fig2_label.ext;
+	label->ext_utf16 = fig2_label.ext_utf16;
+
+	std::string what = extension == 0 ? "EId " + StringTools::IntToHex(id, 4) + ": ensemble" :
+			"SId " + StringTools::IntToHex(id, 4) + (extension == 4 ? ", SCIdS " + std::to_string(scids) + ": service component" : ": programme service");
+	std::string label_str = ConvertLabelToUTF8(*label, nullptr);
+	fprintf(stderr, "FICDecoder: %s extended label '" "\x1B[32m" "%s" "\x1B[0m" "'\n", what.c_str(), label_str.c_str());
+	Log(what + " extended label '" + label_str + "'");
+
+	if(service)
+		UpdateService(*service);
+	else
+		UpdateEnsemble();
+}
+
+// the FIG 1 part of a label, its FIG 2 part (if any) kept
+static FIC_LABEL WithFIG1(const FIC_LABEL& current, const FIC_LABEL& fig1) {
+	FIC_LABEL label = current;
+	label.charset = fig1.charset;
+	memcpy(label.label, fig1.label, sizeof(label.label));
+	label.short_label_mask = fig1.short_label_mask;
+	return label;
+}
+
+void FICDecoder::ProcessFIG1_0(uint16_t eid, const FIC_LABEL& fig1_label) {
+	FIC_LABEL label = WithFIG1(ensemble.label, fig1_label);
 	if(ensemble.label != label) {
 		ensemble.label = label;
 
 		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = DeriveShortLabelUTF8(label_str, label.short_label_mask);
+		std::string short_label_str = ShortLabelUTF8(label);
 		fprintf(stderr, "FICDecoder: EId 0x%04X: ensemble label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
 				eid, label_str.c_str(), short_label_str.c_str());
 		Log("EId " + StringTools::IntToHex(eid, 4) + ": ensemble label '" + label_str + "' ('" + short_label_str + "')");
@@ -1471,13 +1596,14 @@ void FICDecoder::ProcessFIG1_0(uint16_t eid, const FIC_LABEL& label) {
 	}
 }
 
-void FICDecoder::ProcessFIG1_1(uint16_t sid, const FIC_LABEL& label) {
+void FICDecoder::ProcessFIG1_1(uint16_t sid, const FIC_LABEL& fig1_label) {
 	FIC_SERVICE& service = GetService(sid);
+	FIC_LABEL label = WithFIG1(service.label, fig1_label);
 	if(service.label != label) {
 		service.label = label;
 
 		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = DeriveShortLabelUTF8(label_str, label.short_label_mask);
+		std::string short_label_str = ShortLabelUTF8(label);
 		fprintf(stderr, "FICDecoder: SId 0x%04X: programme service label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
 				sid, label_str.c_str(), short_label_str.c_str());
 		Log("SId " + StringTools::IntToHex(sid, 4) + ": programme service label '" + label_str + "' ('" + short_label_str + "')");
@@ -1486,16 +1612,17 @@ void FICDecoder::ProcessFIG1_1(uint16_t sid, const FIC_LABEL& label) {
 	}
 }
 
-void FICDecoder::ProcessFIG1_4(uint16_t sid, int scids, const FIC_LABEL& label) {
+void FICDecoder::ProcessFIG1_4(uint16_t sid, int scids, const FIC_LABEL& fig1_label) {
 	// programme services only
 
 	FIC_SERVICE& service = GetService(sid);
 	FIC_LABEL& comp_label = service.comp_labels[scids];
+	FIC_LABEL label = WithFIG1(comp_label, fig1_label);
 	if(comp_label != label) {
 		comp_label = label;
 
 		std::string label_str = ConvertLabelToUTF8(label, nullptr);
-		std::string short_label_str = DeriveShortLabelUTF8(label_str, label.short_label_mask);
+		std::string short_label_str = ShortLabelUTF8(label);
 		fprintf(stderr, "FICDecoder: SId 0x%04X, SCIdS %2d: service component label '" "\x1B[32m" "%s" "\x1B[0m" "' ('" "\x1B[32m" "%s" "\x1B[0m" "')\n",
 				sid, scids, label_str.c_str(), short_label_str.c_str());
 		Log("SId " + StringTools::IntToHex(sid, 4) + ", SCIdS " + std::to_string(scids) + ": service component label '" + label_str + "' ('" + short_label_str + "')");
@@ -1698,7 +1825,15 @@ std::string FICDecoder::ConvertLabelToUTF8(const FIC_LABEL& label, std::string* 
 	if(label.IsNone())
 		return "";
 
-	std::string result = CharsetTools::ConvertTextToUTF8(label.label, sizeof(label.label), label.charset, false, charset_name);
+	// the FIG 2 extended label if any (UTF-8 or UTF-16), else the FIG 1 label
+	std::string result;
+	if(!label.ext.empty()) {
+		result = CharsetTools::ConvertTextToUTF8(&label.ext[0], label.ext.size(), label.ext_utf16 ? 0b0110 : 0b1111, false, charset_name);
+		if(charset_name)
+			*charset_name += " (FIG 2)";
+	} else {
+		result = CharsetTools::ConvertTextToUTF8(label.label, sizeof(label.label), label.charset, false, charset_name);
+	}
 
 	// discard trailing spaces
 	size_t last_pos = result.find_last_not_of(' ');
@@ -1786,11 +1921,12 @@ std::string FICDecoder::ConvertLanguageToString(const int value) {
 }
 
 std::string FICDecoder::ConvertLTOToString(const int value) {
-	// just to silence recent GCC's truncation warnings
-	int lto_value = value % 0x3F;
+	// value: signed number of half hours - the sign kept apart, so that e.g. -1 gives "-00:30"
+	// (modulo: just to silence recent GCC's truncation warnings)
+	int half_hours = std::abs(value) % 0x3F;
 
-	char lto_string[7];
-	snprintf(lto_string, sizeof(lto_string), "%+03d:%02d", lto_value / 2, (lto_value % 2) ? 30 : 0);
+	char lto_string[8];
+	snprintf(lto_string, sizeof(lto_string), "%c%02d:%02d", value < 0 ? '-' : '+', half_hours / 2, (half_hours % 2) ? 30 : 0);
 	return lto_string;
 }
 
@@ -1812,9 +1948,20 @@ std::string FICDecoder::ConvertDateTimeToString(FIC_DAB_DT utc_dt, const int lto
 	if(lto)
 		utc_dt.dt.tm_min += lto * 30;
 
-	// normalize time (apply LTO, set day of week)
-	if(mktime(&utc_dt.dt) == (time_t) -1)
+	// normalize time (apply LTO, set day of week) - as UTC: mktime() would take it as the local time
+	// of this computer, and shift it by an hour in the hour skipped when its daylight saving time begins
+#ifdef _WIN32
+	time_t t = _mkgmtime(&utc_dt.dt);
+#else
+	time_t t = timegm(&utc_dt.dt);
+#endif
+	if(t == (time_t) -1)
 		throw std::runtime_error("FICDecoder: error while normalizing date/time");
+#ifdef _WIN32
+	gmtime_s(&utc_dt.dt, &t);
+#else
+	gmtime_r(&t, &utc_dt.dt);
+#endif
 
 	std::string result;
 	char s[11];
@@ -1857,23 +2004,34 @@ std::string FICDecoder::ConvertASuTypeToString(const int value) {
 }
 
 std::string FICDecoder::ConvertUATypeToString(const int value) {
-	// ETSI TS 101 756 table 16 (registered User Application types)
+	// ETSI TS 101 756 V2.5.1 table 16 (registered User Application types) - the types no longer in use
+	// ("Not used") keep their former name, flagged as such
 	switch(value) {
 	case 0x002: return "MOT Slideshow";
-	case 0x003: return "MOT Broadcast Web Site";
+	case 0x003: return "MOT Broadcast Web Site (not used)";
 	case 0x004: return "TPEG";
-	case 0x005: return "DGPS";
-	case 0x006: return "TMC";
-	case 0x007: return "EPG (SPI)";
-	case 0x008: return "DAB Java";
+	case 0x005: return "DGPS (not used)";
+	case 0x006: return "TMC (not used)";
+	case 0x007: return "SPI";
+	case 0x008: return "DAB Java (not used)";
 	case 0x009: return "DMB";
-	case 0x00a: return "IPDC services";
-	case 0x00b: return "Voice applications";
-	case 0x00c: return "Middleware";
+	case 0x00a: return "IPDC services (not used)";
+	case 0x00b: return "Voice applications (not used)";
+	case 0x00c: return "Middleware (not used)";
 	case 0x00d: return "Filecasting";
+	case 0x00e: return "FIS";
 	case 0x44a: return "Journaline";
 	}
 	return "data service (UAtype " + StringTools::IntToHex(value, 3) + ")";
+}
+
+// the short label: from the FIG 1 label and its character flag field (a FIG 2 label has none)
+std::string FICDecoder::ShortLabelUTF8(const FIC_LABEL& label) {
+	if(label.charset == FIC_LABEL::charset_none)
+		return "";
+	FIC_LABEL fig1 = label;
+	fig1.ext.clear();
+	return DeriveShortLabelUTF8(ConvertLabelToUTF8(fig1, nullptr), label.short_label_mask);
 }
 
 std::string FICDecoder::DeriveShortLabelUTF8(const std::string& long_label, uint16_t short_label_mask) {

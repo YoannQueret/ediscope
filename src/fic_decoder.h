@@ -52,19 +52,25 @@ struct FIG1_HEADER {
 };
 
 struct FIC_LABEL {
+	// FIG 1 label (charset_none: none received)
 	int charset;
 	uint8_t label[16];
 	uint16_t short_label_mask;
+	// FIG 2 extended label (Ver = 1), complete (all its segments) - empty: none; shown instead of the
+	// FIG 1 label when present (it can carry any script), the short label still coming from FIG 1
+	std::vector<uint8_t> ext;
+	bool ext_utf16;		// else UTF-8
 
 	static const int charset_none = -1;
-	bool IsNone() const {return charset == charset_none;}
+	bool IsNone() const {return charset == charset_none && ext.empty();}
 
-	FIC_LABEL() : charset(charset_none), short_label_mask(0x0000) {
+	FIC_LABEL() : charset(charset_none), short_label_mask(0x0000), ext_utf16(false) {
 		memset(label, 0x00, sizeof(label));
 	}
 
 	bool operator==(const FIC_LABEL & fic_label) const {
-		return charset == fic_label.charset && !memcmp(label, fic_label.label, sizeof(label)) && short_label_mask == fic_label.short_label_mask;
+		return charset == fic_label.charset && !memcmp(label, fic_label.label, sizeof(label)) && short_label_mask == fic_label.short_label_mask &&
+				ext == fic_label.ext && ext_utf16 == fic_label.ext_utf16;
 	}
 	bool operator!=(const FIC_LABEL & fic_label) const {
 		return !(*this == fic_label);
@@ -317,18 +323,19 @@ struct FIC_LINKED_SERVICE {
 	enum TYPE {
 		DAB_SID,		// id = 16-bit DAB SId (same country if the set is national, ecc gives the country if international)
 		RDS_PI,			// id = RDS PI-code (FM alternative)
-		DRM_AMSS_ID,	// id = DRM or AMSS Service Identifier, least significant 2 bytes only
+		DRM_AMSS_ID,	// id = DRM or AMSS Service Identifier: 24 bits, or only its 2 least significant bytes (id_lsb_only)
 		DATA_SID,		// id = 32-bit data service SId (P/D=1 linkage set - rare)
 	};
 
 	TYPE type;
 	uint32_t id;
-	int ecc;	// only ever set for DAB_SID in an international (ILS) set - ecc_none otherwise
+	int ecc;	// only ever set for DAB_SID / RDS_PI in an international (ILS) set - ecc_none otherwise
+	bool id_lsb_only;	// DRM_AMSS_ID: national set - the byte that would carry its most significant byte isn't there
 
 	static const int ecc_none = -1;
-	FIC_LINKED_SERVICE() : type(DAB_SID), id(0), ecc(ecc_none) {}
+	FIC_LINKED_SERVICE() : type(DAB_SID), id(0), ecc(ecc_none), id_lsb_only(false) {}
 
-	bool operator==(const FIC_LINKED_SERVICE& o) const {return type == o.type && id == o.id && ecc == o.ecc;}
+	bool operator==(const FIC_LINKED_SERVICE& o) const {return type == o.type && id == o.id && ecc == o.ecc && id_lsb_only == o.id_lsb_only;}
 	bool operator!=(const FIC_LINKED_SERVICE& o) const {return !(*this == o);}
 };
 
@@ -603,6 +610,8 @@ private:
 	void ProcessFIG0_26(const uint8_t *data, size_t len);
 
 	void ProcessFIG1(const uint8_t *data, size_t len);
+	void ProcessFIG2(const uint8_t *data, size_t len);
+	void UpdateLabel(int ext, uint16_t id, int scids, const FIC_LABEL& label);
 	void ProcessFIG1_0(uint16_t eid, const FIC_LABEL& label);
 	void ProcessFIG1_1(uint16_t sid, const FIC_LABEL& label);
 	void ProcessFIG1_4(uint16_t sid, int scids, const FIC_LABEL& label);
@@ -641,6 +650,16 @@ private:
 	fic_service_linking_sets_t service_linking_sets;	// from FIG 0/6
 	fic_frequency_infos_t frequency_infos;				// from FIG 0/21
 	fic_oe_services_t oe_services;						// from FIG 0/24
+
+	// FIG 2 extended labels being reassembled from their segments, per extension and identifier
+	struct FIG2_ASSEMBLY {
+		bool toggle = false;
+		int count = -1;			// segments - 1, from segment 0 (-1: not received yet)
+		bool utf16 = false;
+		std::vector<uint8_t> segments[8];
+		uint8_t received = 0;	// bit n: segment n received
+	};
+	std::map<int64_t, FIG2_ASSEMBLY> fig2_assemblies;
 	fic_oe_announcement_supports_t oe_announcement_supports;	// from FIG 0/25
 	fic_oe_asw_clusters_t oe_asw_clusters;				// from FIG 0/26
 
@@ -695,6 +714,7 @@ public:
 	static uint32_t OEAnnouncementKey(uint8_t oe_cid, uint16_t target_sid) {return (uint32_t) oe_cid << 16 | target_sid;}
 
 	static std::string ConvertLabelToUTF8(const FIC_LABEL& label, std::string* charset_name);
+	static std::string ShortLabelUTF8(const FIC_LABEL& label);
 	static std::string ConvertLanguageToString(const int value);
 	static std::string ConvertLTOToString(const int value);
 	static std::string ConvertInterTableIDToString(const int value);
