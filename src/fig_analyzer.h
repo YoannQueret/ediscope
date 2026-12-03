@@ -383,6 +383,11 @@ private:
 	int64_t completeness_tf;	// transmission frame of the last completeness check
 	std::map<std::string, double> pending_since;	// finding key -> since when its condition holds
 	std::map<std::string, Event*> open_findings;	// finding key -> its event, while a series
+	// coding (TS 101 756 annex D, doc section 5.6)
+	std::vector<uint8_t> fig09_last, fig09_prev;	// the last two different FIG 0/9 contents...
+	double fig09_change_ms;		// ...and when the last one replaced the previous one
+	double fig10_long_ms;		// last FIG 0/10 in the long form (-1: none)
+	std::map<uint32_t, std::pair<int, double>> pty_sd;	// FIG 0/17 SId -> (last S/D flag, when it last changed)
 	std::set<uint64_t> fig08_in_frame;	// FIG 0/8 / FIG 0/13 of the current configuration in the current frame: Key(P/D, SId, SCIdS)
 	std::set<uint64_t> fig13_in_frame;
 	size_t fig_in_fib;			// the FIG being analysed: its number in its FIB (from 0)
@@ -409,7 +414,7 @@ private:
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
 	Event& Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting, FIGVerdict verdict = FIGVerdict::FAIL);
 	void CheckSameCIF();
-	void PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding);
+	void PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding, double hold_ms = 0);
 	bool Alive(const std::string& check_id, uint64_t key) const;
 	void CheckPositions(const uint8_t *data, size_t len);
 	void CheckCompleteness();

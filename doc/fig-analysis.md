@@ -16,7 +16,7 @@ The code is in `src/fig_analyzer.cpp` / `.h` (the analysis) and `src/ediscope_qt
 | ETSI EN 300 401 V2.2.1 (2026-06), clauses 5.1, 5.2 | FIB structure, mapping of FIBs to CIFs and transmission frames |
 | ETSI EN 300 401 V2.2.1, clauses 6.1, 6.4.1, 6.5 | MCI signalled in every 96 ms period, FIG 0/0 (fixed position, change flags), multiplex reconfiguration |
 | ETSI EN 300 401 V2.2.1, clauses 6.x and 8.1.x | Syntax of each FIG, database keys (SIV, CEI), announcement continuation |
-| ETSI TS 101 756 V2.5.1 (2025-06), annex D | FIC coding rules (FIG 0/0 and 0/7 positions maintained during a reconfiguration, FIG 0/14 for all packet mode sub-channels) |
+| ETSI TS 101 756 V2.5.1 (2025-06), annex D | FIC coding rules (FIG 0/0 and 0/7 positions maintained during a reconfiguration, FIG 0/14 for all packet mode sub-channels, labels, coding of FIG 0/6, 0/9, 0/10, 0/17, 0/18, 0/19, 0/21, deprecated FIGs, 5.6) |
 | ETSI TS 104 089 V1.1.1 (2024-09), clause 6.6 | FIG 0/15 (emergency warning system): all information once per second |
 | ETSI TS 102 693 V1.1.2 (2009-11), ETS 300 799 (1997-09) | EDI (`deti` TAG item) and ETI headers: frame counters, frame phase |
 
@@ -466,6 +466,44 @@ without any finding is OK - it is listed as soon as it has something to evaluate
   its last interval longer than one transmission frame (a FIG 0/8 sent in every transmission frame
   isn't at the slower rate).
 
+### 5.6 Coding: TS 101 756 annex D and EN 300 401 V2
+
+TS 101 756 annex D (normative) lists the requirements an ensemble meets when coded according to EN
+300 401 V2 (the one FIG 0/7 confirms, D.1). Those that can be told from the FIC are checked, each
+failure a finding (5.5): Not compliant ("shall"), Degraded for the deprecated FIGs ("strongly
+recommended NOT", 9.6). They are judged whether FIG 0/7 is signalled or not: the analysis judges
+against EN 300 401 V2.2.1.
+
+| Check | FIG | Requirement |
+|---|---|---|
+| Labels of the services and components | 1/x | "Service labels shall be signalled for all services and service component labels shall be signalled for all audio secondary service components (...) Service component labels shall NOT be signalled for primary service components" (D.2.2) |
+| Coding | 1/x | "This field [Charset] shall be set to 0000"; "Not more than 8 of the bi [character flags] may be set to "1"" (EN 300 401 clause 5.2.2.2) |
+| Coding | 0/6 | "IdLQ = 10 is not used; no dummy identifiers" (D.3.1.2) |
+| Coding | 0/9 | "there shall be a single FIG 0/9 per ensemble" (D.3.1.3) |
+| Coding | 0/10 | "The long form of date and time shall be used when FIG 0/10 is signalled" (D.3.1.4) |
+| Coding | 0/17 | no language field nor complementary code; "only a single programme type per service, either static or dynamic (but not both)" (D.3.1.5) |
+| Coding | 0/18 | at most 7 clusters; "the ASu bit 0 (alarm) shall not be set" (D.3.1.6) |
+| Coding | 0/19 | "ClusterID = 0 is no longer permitted" (D.3.1.7); no Region (removed with V2) |
+| Coding | 0/21 | "The Region Id and transmission modes II, III and IV have been removed and shall not be signalled. Frequencies for FM without RDS or AM shall not be signalled" (D.3.1.8): only the R&M codes 0000, 0110, 1000, 1110, and for a DAB ensemble the control fields 00000 to 00011 (EN 300 401 clause 8.1.8) |
+| Deprecated FIGs | - | FIG 0/11, 0/12, 0/16, 0/22, 0/27, 0/28, 1/3, 2/3, 2/7: "It is strongly recommended NOT to signal these FIGs" (D.3.3) |
+
+- **Labels** are judged with the completeness of the MCI (5.5), once per transmission frame: each
+  service of FIG 0/2 still signalled has a label still signalled - FIG 1/1 or FIG 2/1 for a 16-bit
+  SId, FIG 1/5 or FIG 2/5 for a 32-bit one; each audio secondary component (TMId 00, P/S = 0) has
+  its component label (FIG 1/4 or FIG 2/4), its SCIdS found through the FIG 0/8 defining it (a
+  component without FIG 0/8 is already a finding, 5.5). A missing label is a finding once missing
+  for 3072 ms in a row (labels: once per second, one third of it at least). A FIG 1/4 or FIG 2/4
+  with SCIdS 0 (the primary component) is a finding as soon as it is seen. The labels of data
+  secondary components are only required for those "that require human selection", which can't be
+  told: not checked.
+- **Single FIG 0/9:** two different FIG 0/9 alternating - a content, another one, the first one
+  again within 10 s - are more than one; a change of content alone (e.g. a new LTO) isn't.
+- **FIG 0/10:** no FIG 0/10 in the long form (UTC flag set) for more than 3072 ms while FIG 0/10 is
+  signalled: "Short form only" (held 1056 ms more, 5.5). The short form in addition is allowed.
+- **Single PTy:** the S/D flag of a service's FIG 0/17 going back and forth within 10 s is both a
+  static and a dynamic PTy; a change from one to the other alone isn't.
+- The other ones are checked on each FIG, as it comes.
+
 ## 6. Bursts
 
 | Burst | FIG | Nominal | Window |
@@ -716,7 +754,7 @@ current configuration's (its alternation with the next one, 7.2). Their position
 ### 9.6 "Should": Degraded
 
 A finding on a recommendation ("should": the database entry within 10 s, FIG 0/8 and 0/13 in the
-same CIF) is Degraded, not Not compliant - the requirement isn't met, but it isn't mandatory. The
+same CIF; "strongly recommended NOT": the deprecated FIGs, 5.6) is Degraded, not Not compliant - the requirement isn't met, but it isn't mandatory. The
 lead time of a reconfiguration is the exception: "although a shorter period is permissible" makes
 a shorter one allowed, only pointed out in the note of the event (5.4).
 
@@ -748,6 +786,12 @@ the verdicts of the current configuration's checks.
   on its recurrence (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
+- From TS 101 756 annex D, what can't be told from the FIC: the Alarm flag of FIG 0/0 "shall only
+  be active if alarm announcement signalling (...) is supported by the multiplexer (...) and alarm
+  announcements are operationally supported" (D.2.1); "Ensembles that use reconfiguration shall
+  signal FIG 0/20 for all part-time services and service components" (D.2.2, which services are
+  part-time); the labels of data secondary components "that require human selection" (D.2.2); the
+  dynamic label (D.3.2, carried in the PAD, not in the FIC).
 - The completeness of FIG 0/13: "FIG 0/13 (User application information) shall be signalled for all
   user applications with a user application type defined in table 16" (TS 101 756 annex D.2.1),
   but which user applications a component carries (e.g. a slideshow in the PAD) can't be told from

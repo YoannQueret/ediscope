@@ -229,6 +229,17 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("0/21e10","FIG 0/21", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.4.4.1)", B, 0);
 	AddCheck("0/24e10","FIG 0/24", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.3.4.1)", B, 0);
 	AddCheck("0/813",  "FIG 0/13", "FIG 0/8 and 0/13 in the same CIF",            "FIG 0/8 and FIG 0/13 of a component in the FIBs of the same CIF (should, EN 300 401 clause 6.1)", B, 0);
+	// TS 101 756 annex D (normative), EN 300 401 V2.2.1: coding rules, each failure a finding (doc section 5.6)
+	AddCheck("labels", "FIG 1/x",  "Labels of the services and components",       "a label for every service, every audio secondary component; none for a primary component (TS 101 756 annex D.2.2)", B, 0);
+	AddCheck("c1",     "FIG 1/x",  "Coding",                                      "charset 0000, at most 8 characters in the short label (EN 300 401 clause 5.2.2.2)", B, 0);
+	AddCheck("c0/6",   "FIG 0/6",  "Coding",                                      "no IdLQ 10 (TS 101 756 annex D.3.1.2)", B, 0);
+	AddCheck("c0/9",   "FIG 0/9",  "Coding",                                      "a single FIG 0/9 (TS 101 756 annex D.3.1.3)", B, 0);
+	AddCheck("c0/10",  "FIG 0/10", "Coding",                                      "the long form (TS 101 756 annex D.3.1.4)", B, 0);
+	AddCheck("c0/17",  "FIG 0/17", "Coding",                                      "no language nor complementary code, a single PTy, static or dynamic (TS 101 756 annex D.3.1.5)", B, 0);
+	AddCheck("c0/18",  "FIG 0/18", "Coding",                                      "at most 7 clusters, ASu bit 0 (alarm) not set (TS 101 756 annex D.3.1.6)", B, 0);
+	AddCheck("c0/19",  "FIG 0/19", "Coding",                                      "no Cluster Id 0, no Region (TS 101 756 annex D.3.1.7, EN 300 401 clause 8.1.6.2)", B, 0);
+	AddCheck("c0/21",  "FIG 0/21", "Coding",                                      "R&M and control field values defined only (TS 101 756 annex D.3.1.8, EN 300 401 clause 8.1.8)", B, 0);
+	AddCheck("deprec", "FIG",      "Deprecated FIGs",                             "not signalled (strongly recommended, TS 101 756 annex D.3.3)", B, 0);
 	checks["0/0"].no_allowance = true;
 	for(const char *id : {"0/6dbc", "0/21dbc", "0/24dbc"})
 		checks[id].no_first_wait = true;
@@ -287,6 +298,11 @@ void FIGAnalyzer::Reset() {
 	fib_starts_with_00 = false;
 	fig08_in_frame.clear();
 	fig13_in_frame.clear();
+	fig09_last.clear();
+	fig09_prev.clear();
+	fig09_change_ms = 0;
+	fig10_long_ms = -1;
+	pty_sd.clear();
 	last_switch_pos = -1;
 	first_switch_ms = -1;
 	last_switch_ms = -1;
@@ -806,6 +822,11 @@ void FIGAnalyzer::ProcessFIG(int type, const uint8_t *data, size_t len) {
 	fig.gaps.Occurred(now_ms);
 	fig.bytes += 1 + len;
 
+	// "It is strongly recommended NOT to signal these FIGs" (TS 101 756 annex D.3.3)
+	checks["deprec"].evaluated = true;
+	if((type == 0 && (ext == 11 || ext == 12 || ext == 16 || ext == 22 || ext == 27 || ext == 28)) || ((type == 1 || type == 2) && ext == 3) || (type == 2 && ext == 7))
+		Finding("deprec", name, "Deprecated FIG signalled", name + " is deprecated", false, FIGVerdict::DEGRADED);
+
 	switch(type) {
 	case 0:
 		ProcessFIG0(data, len);
@@ -881,6 +902,12 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			const uint8_t *field = data + offset;
 			offset += field_len;
 
+			// "linkage sets shall not have Ids for FM without RDS or AM without AMSS (i.e. IdLQ = 10 is not
+			// used; no dummy identifiers)" (TS 101 756 annex D.3.1.2)
+			checks["c0/6"].evaluated = true;
+			if(((field[2] >> 5) & 0x03) == 2)
+				Finding("c0/6", name, "IdLQ 10 (reserved)", "an Id list with IdLQ 10 - no Ids for FM without RDS or AM without AMSS", false);
+
 			Occurrence("0/6act", key, name);
 			if(cn) {
 				Continuation("0/6db", key, name);
@@ -911,6 +938,17 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				uint16_t id = data[offset] << 8 | data[offset + 1];
 				int rm = (data[offset + 2] >> 4) & 0x0F;
 				const uint8_t *fi = data + offset;
+				// only the R&M codes defined (TS 101 756 annex D.3.1.8: no FM without RDS, no AM) and, for a DAB
+				// ensemble, the control fields defined (no Region Id, no transmission mode II, III or IV)
+				checks["c0/21"].evaluated = true;
+				if(rm != 0 && rm != 6 && rm != 8 && rm != 14)
+					Finding("c0/21", "Id " + Hex(id, 4), "R&M " + std::to_string(rm >> 3) + std::to_string((rm >> 2) & 1) + std::to_string((rm >> 1) & 1) + std::to_string(rm & 1) + " (reserved)",
+							"only DAB (0000), DRM (0110), FM with RDS (1000) and AMSS (1110) are defined", false);
+				else if(rm == 0)
+					for(size_t f = 0; f + 3 <= length_of_freq_list; f += 3)
+						if((fi[3 + f] >> 3) > 3)
+							Finding("c0/21", "EId " + Hex(id, 4), "Control field reserved", "control field " + std::to_string(fi[3 + f] >> 3) +
+									" - only geographically adjacent or not, with or without transmission mode I, are defined", false);
 				offset += 3 + length_of_freq_list;
 
 				static const char *ranges[16] = {"DAB", "?", "?", "?", "?", "?", "DRM", "?", "FM", "?", "?", "?", "?", "?", "AMSS", "?"};
@@ -973,6 +1011,12 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			uint8_t cid = data[offset];
 			uint16_t asw = data[offset + 1] << 8 | data[offset + 2];
 			bool new_flag = data[offset + 3] & 0x80;
+			// "ClusterID = 0 is no longer permitted" (TS 101 756 annex D.3.1.7); no Region (V1)
+			checks["c0/19"].evaluated = true;
+			if(cid == 0)
+				Finding("c0/19", "Cluster 00", "Cluster Id 0", "Cluster Id 0 is no longer permitted", false);
+			if(field_len == 5)
+				Finding("c0/19", "Cluster " + Hex(cid, 2), "Region signalled (Rfa bit set)", "the Region flag and Region Id of EN 300 401 V1 were removed", false);
 			offset += field_len;
 			Announcement("0/19", Key(0, cid), "Cluster " + Hex(cid, 2), asw, new_flag);
 		}
@@ -1177,13 +1221,28 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 		}
 		break;
 	case 9:
-		if(fits(0, 3))
+		if(fits(0, 3)) {
 			Occurrence("0/9", 0, "Ensemble");
+			// "there shall be a single FIG 0/9 per ensemble" (TS 101 756 annex D.3.1.3): two contents
+			// alternating (A, B, A within 10 s) are more than one FIG 0/9
+			std::vector<uint8_t> content(data, data + len);
+			checks["c0/9"].evaluated = true;
+			if(content != fig09_last) {
+				if(content == fig09_prev && now_ms - fig09_change_ms <= 10000)
+					Finding("c0/9", "Ensemble", "More than one FIG 0/9", "different FIG 0/9 alternating", false);
+				fig09_prev = fig09_last;
+				fig09_last = content;
+				fig09_change_ms = now_ms;
+			}
+		}
 		break;
 	case 10:
 		// short form, or long form (UTC flag) with seconds and milliseconds
-		if(fits(0, 4) && fits(0, data[2] & 0x08 ? 6 : 4))
+		if(fits(0, 4) && fits(0, data[2] & 0x08 ? 6 : 4)) {
 			Occurrence("0/10", 0, "Date and time");
+			if(data[2] & 0x08)
+				fig10_long_ms = now_ms;
+		}
 		break;
 	case 13:
 		for(size_t offset = 0; offset < len;) {
@@ -1222,6 +1281,21 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = 4 + (data[offset + 2] & 0x20 ? 1 : 0) + (data[offset + 2] & 0x10 ? 1 : 0);
 			if(!fits(offset, field_len))
 				break;
+			// TS 101 756 annex D.3.1.5: no language field nor complementary code, "only a single programme
+			// type per service, either static or dynamic (but not both)" - S/D going back and forth within
+			// 10 s is both
+			checks["c0/17"].evaluated = true;
+			if(data[offset + 2] & 0x30)
+				Finding("c0/17", "SId " + Hex(sid, 4), "Language or complementary code (removed)", "the L and CC flags of EN 300 401 V1 set", false);
+			int sd = data[offset + 2] >> 7;
+			std::map<uint32_t, std::pair<int, double>>::iterator pty = pty_sd.find(sid);
+			if(pty == pty_sd.end()) {
+				pty_sd[sid] = std::make_pair(sd, -1.0);
+			} else if(pty->second.first != sd) {
+				if(pty->second.second >= 0 && now_ms - pty->second.second <= 10000)
+					Finding("c0/17", "SId " + Hex(sid, 4), "Both a static and a dynamic PTy", "the S/D flag alternating", false);
+				pty->second = std::make_pair(sd, now_ms);
+			}
 			offset += field_len;
 			Occurrence("0/17", Key(0, sid), "SId " + Hex(sid, 4));
 		}
@@ -1236,6 +1310,12 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			size_t field_len = 5 + (data[offset + 4] & 0x1F);
 			if(!fits(offset, field_len))
 				break;
+			// TS 101 756 annex D.3.1.6: at most 7 clusters (3 bits), "the ASu bit 0 (alarm) shall not be set"
+			checks["c0/18"].evaluated = true;
+			if((data[offset + 4] & 0x1F) > 7)
+				Finding("c0/18", "SId " + Hex(sid, 4), "More than 7 clusters", std::to_string(data[offset + 4] & 0x1F) + " clusters", false);
+			if(data[offset + 3] & 0x01)
+				Finding("c0/18", "SId " + Hex(sid, 4), "ASu bit 0 (alarm) set", "alarm support is signalled by FIG 0/0 (Al flag)", false);
 			offset += field_len;
 			Occurrence("0/18", Key(0, sid), "SId " + Hex(sid, 4));
 		}
@@ -1355,6 +1435,18 @@ void FIGAnalyzer::ProcessFIG1(const uint8_t *data, size_t len) {
 		Malformed("FIG of " + std::to_string(len + 2) + " bytes, " + std::to_string(id_len + 20) + " expected (identifier, label, character flag field)");
 		return;
 	}
+	// "This field shall be set to 0000"; "Not more than 8 of the bi may be set to "1"" (EN 300 401 clause 5.2.2.2)
+	checks["c1"].evaluated = true;
+	int charset = fig_raw[1] >> 4;
+	if(charset != 0)
+		Finding("c1", name, "Charset not 0000", "charset " + std::to_string(charset) + " - FIG 1 labels use the Complete EBU Latin based repertoire only (FIG 2 for other scripts)", false);
+	int flags = 0;
+	for(uint16_t f = data[id_len + 16] << 8 | data[id_len + 17]; f; f &= f - 1)
+		flags++;
+	if(flags > 8)
+		Finding("c1", name, "More than 8 characters in the short label", std::to_string(flags) + " character flags set", false);
+	if(ext == 4 && (data[0] & 0x0F) == 0)
+		Finding("labels", name, "Label of a primary component", "service component labels shall not be signalled for primary service components (SCIdS 0)", false);
 	Occurrence("1", key, name);
 }
 
@@ -1373,6 +1465,8 @@ void FIGAnalyzer::ProcessFIG2(const uint8_t *data, size_t len) {
 		return;
 	}
 	name[0] = (char) tolower(name[0]);
+	if(ext == 4 && (data[0] & 0x0F) == 0 && segment == 0)
+		Finding("labels", "Extended " + name, "Label of a primary component", "service component labels shall not be signalled for primary service components (SCIdS 0)", false);
 	Occurrence("2", key | segment, "Extended " + name + ", segment " + std::to_string(segment));
 }
 
@@ -1934,13 +2028,13 @@ FIGAnalyzer::Event& FIGAnalyzer::Finding(const std::string& check_id, const std:
 
 // a lasting finding (MCI completeness): only once its condition has held for 1056 ms in a row - the
 // time for the MCI to come round even at a third of its rate, and more (doc section 5.5)
-void FIGAnalyzer::PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding) {
+void FIGAnalyzer::PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding, double hold_ms) {
 	std::string key = check_id + "|" + entity + "|" + what;
 	holding.insert(key);
 	std::map<std::string, double>::iterator it = pending_since.find(key);
 	if(it == pending_since.end())
 		it = pending_since.emplace(key, now_ms).first;
-	if(now_ms - it->second >= OKLimit(1000))
+	if(now_ms - it->second >= (hold_ms > 0 ? hold_ms : OKLimit(1000)))
 		Finding(check_id, entity, what, detail, true);
 }
 
@@ -2052,6 +2146,43 @@ void FIGAnalyzer::CheckCompleteness() {
 				if(!Alive("0/14", Key(0, subch->second)))
 					PendingFinding("mcifec", "SubChId " + std::to_string(subch->second), "FEC scheme not signalled (FIG 0/14)",
 							"packet mode sub-channel, carrying SCId " + std::to_string(ref.id) + " of " + service, holding);
+			}
+		}
+
+		// "The long form of date and time shall be used when FIG 0/10 is signalled" (TS 101 756 annex D.3.1.4)
+		if(Alive("0/10", 0)) {
+			checks["c0/10"].evaluated = true;
+			if(fig10_long_ms < 0 || now_ms - fig10_long_ms > DegradedLimit(1000))
+				PendingFinding("c0/10", "Date and time", "Short form only", "no FIG 0/10 in the long form (UTC flag set: with seconds and milliseconds) for more than 3 s", holding);
+		}
+
+		// "Service labels shall be signalled for all services and service component labels shall be signalled
+		// for all audio secondary service components" (TS 101 756 annex D.2.2) - FIG 1 or FIG 2; the
+		// component found through its FIG 0/8 (SubChId -> SCIdS); held 3072 ms (labels: once per second,
+		// one third of it at least)
+		auto label_alive = [this](uint64_t key) {return Alive("1", key) || Alive("2", key);};
+		for(const std::pair<const uint64_t, std::vector<ComponentRef>>& kv : service_refs) {
+			if(!Alive("0/2", kv.first))
+				continue;
+			const std::string& service = checks["0/2"].entities[kv.first].name;
+			bool pd = kv.first >> 48;
+			uint32_t sid = (kv.first >> 16) & 0xFFFFFFFF;
+			checks["labels"].evaluated = true;
+			if(!label_alive(pd ? Key(5, sid) : Key(1, sid)))
+				PendingFinding("labels", service, "Service without a label", std::string("no ") + (pd ? "data service label (FIG 1/5, FIG 2/5)" : "programme service label (FIG 1/1, FIG 2/1)"),
+						holding, DegradedLimit(1000));
+			for(const ComponentRef& ref : kv.second) {
+				if(ref.tmid != 0 || ref.primary)
+					continue;
+				for(const std::pair<const uint64_t, std::pair<bool, int>>& f8 : fig08_targets) {
+					if((f8.first >> 48) != (uint64_t) pd || ((f8.first >> 16) & 0xFFFFFFFF) != sid || f8.second != std::make_pair(false, ref.id) ||
+							!Alive(pd ? "0/8d" : "0/8p", Key(0, sid, f8.first & 0xFFFF)))
+						continue;
+					int scids = f8.first & 0x0F;
+					if(!label_alive(Key(4, sid, (pd ? 0x1000 : 0) | scids << 8)))
+						PendingFinding("labels", service + ", SCIdS " + std::to_string(scids), "Audio secondary component without a label",
+								"no service component label (FIG 1/4, FIG 2/4) for the audio secondary component in SubChId " + std::to_string(ref.id), holding, DegradedLimit(1000));
+				}
 			}
 		}
 
