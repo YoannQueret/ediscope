@@ -656,9 +656,10 @@ as much room as the main window); afterwards it keeps the size and position it i
 - **Summary:** observation time and counters (section 4), with the FIC capacity note. Next to
   `Reset`, the ⓘ button lists the standards followed (section 1) with their versions, and the
   reading of the repetition rates (9.4).
-- **Repetition (ETSI):** one row per check that has seen something: FIG, usage, requirement, what
-  was measured (with the number of entities no longer signalled), worst interval, verdicts since
-  start and over the last 60 s. Selecting a check shows:
+- **Repetition (ETSI):** the repetition checks - periodic (5.1 to 5.4) and bursts (6) - one row per
+  check that has seen something: FIG, usage, requirement, what was measured (with the number of
+  entities no longer signalled), worst interval, verdicts since start and over the last 60 s.
+  Selecting a check shows:
   - for a periodic check, its entities: repetitions, minimum/average/maximum interval, time since
     the last occurrence, number of intervals not measurable (3.3; the current one included),
     verdicts since start and over the last 60 s, state ("no start of database", "no longer
@@ -670,6 +671,12 @@ as much room as the main window); afterwards it keeps the size and position it i
     ≤ 10×, beyond, each limit rounded up to whole transmission frames as for the verdicts (so for
     96 ms, the 1.5× and 2× classes share the same limit, 192 ms, and the 2× class stays empty). The
     current interval is not counted.
+- **Conformity (ETSI):** the checks of rules that aren't repetition rates - the multiplex
+  reconfiguration (5.4), positions, Count and completeness of the MCI (5.5), coding (5.6) - one row
+  per check evaluated: FIG, usage, requirement, number of events, verdicts since start and over the
+  last 60 s. A check listed without any event is met (OK). Selecting a check shows its events (laid
+  out as in the Events tab): each finding, a series of the same one within 10 s with its
+  occurrences or how long it lasted, or each reconfiguration.
 - **FIGs:** every FIG seen, whatever its content: count, rate, bytes, longest interval, verdicts of
   its checks (since start, last 60 s); FIG 1/n and 2/n rows show the verdicts of their own entities
   only (e.g. FIG 1/1 those of the service labels).

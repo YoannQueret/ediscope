@@ -122,6 +122,7 @@ struct FIG_ANALYSIS_CHECK {
 	FIGVerdict verdict_60s;		// the same over the last 60 s
 	int no_longer_signalled;	// entities no longer signalled
 	bool burst;					// verdicts come from the events (CEI, announcements) instead of entities
+	bool conformity;			// a conformity check (findings, reconfiguration: doc sections 5.4 to 5.6), not a repetition one
 	int events;					// number of events, for a burst check
 	FIGHistogram histogram;		// all entities (or events) together
 };
@@ -229,6 +230,7 @@ private:
 		bool no_allowance = false;	// periodic: no reconfiguration allowance (FIG 0/0)
 		bool evaluated = false;		// findings check: evaluated at least once (OK while no finding)
 		bool no_first_wait = false;	// slow check whose entities may legitimately appear at any time (database continuations: a new content)
+		bool conformity = false;	// a conformity check, not a repetition one (shown in its own tab)
 		bool announcement = false;	// announcement continuation: expected for the whole announcement, never "no longer signalled"
 		std::map<uint64_t, Entity> entities;
 		int events;

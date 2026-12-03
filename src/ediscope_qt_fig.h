@@ -81,10 +81,15 @@ private:
 	QTableWidget *events_view;
 	QTableWidget *anomalies_view;
 	QString selected_check;			// fig + usage of the selected check, kept across refreshes
+	QTableWidget *conformity_view;	// the conformity checks...
+	QLabel *conformity_title;
+	QTableWidget *conformity_events_view;	// ...and the events of the selected one
+	QString selected_conformity;	// fig + usage of the selected conformity check
 
 	void Refresh();
 	void ShowStandards();
 	void RefreshDetail();
+	void RefreshConformity();
 	void RefreshHistogram();
 	void RefreshAnomalies();
 	static QString EventKey(const FIG_ANALYSIS_EVENT& e);

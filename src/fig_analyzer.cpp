@@ -241,6 +241,10 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("c0/21",  "FIG 0/21", "Coding",                                      "R&M and control field values defined only (TS 101 756 annex D.3.1.8, EN 300 401 clause 8.1.8)", B, 0);
 	AddCheck("deprec", "FIG",      "Deprecated FIGs",                             "not signalled (strongly recommended, TS 101 756 annex D.3.3)", B, 0);
 	checks["0/0"].no_allowance = true;
+	// conformity, not repetition: rules on positions, counters, completeness, coding, the reconfiguration
+	for(const char *id : {"reconf", "0/0pos", "0/7pos", "0/7cnt", "mcisvc", "mciref", "mcifec", "mci08", "0/6e10", "0/21e10", "0/24e10", "0/813",
+			"labels", "c1", "c0/6", "c0/9", "c0/10", "c0/17", "c0/18", "c0/19", "c0/21", "deprec"})
+		checks[id].conformity = true;
 	for(const char *id : {"0/6dbc", "0/21dbc", "0/24dbc"})
 		checks[id].no_first_wait = true;
 	// "for the duration of the announcement" (EN 300 401 clause 8.1.6.2): an announcement in progress
@@ -2468,6 +2472,7 @@ FIG_ANALYSIS_SNAPSHOT FIGAnalyzer::Snapshot() {
 		c.nominal_ms = check.nominal_ms;
 		c.worst_gap_ms = 0;
 		c.burst = check.kind == CheckKind::BURST;
+		c.conformity = check.conformity;
 		c.events = check.events;
 		c.verdict = FIGVerdict::NONE;
 		c.verdict_60s = FIGVerdict::NONE;

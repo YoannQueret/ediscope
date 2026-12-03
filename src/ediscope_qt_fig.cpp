@@ -302,6 +302,37 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 
 	tabs->addTab(splitter, "Repetition (ETSI)");
 
+	// --- "Conformity (ETSI)" tab: the rules that aren't repetition rates (doc sections 5.4 to 5.6) ---
+	QSplitter *conformity_splitter = new QSplitter(Qt::Vertical, tabs);
+	conformity_splitter->setChildrenCollapsible(false);
+	conformity_view = CreateTable({"FIG", "Usage", "Requirement (ETSI)", "Events", "Since start", "Last 60 s"}, conformity_splitter);
+	SetVerdictHeaderTips(conformity_view, 4);
+	conformity_view->horizontalHeaderItem(3)->setToolTip("Findings (each one an event, a series of the same finding within 10 s) - or, for the multiplex reconfiguration, reconfigurations");
+	conformity_view->setSelectionMode(QAbstractItemView::SingleSelection);
+	conformity_view->setSelectionBehavior(QAbstractItemView::SelectRows);
+	connect(conformity_view, &QTableWidget::itemSelectionChanged, this, [this]() {
+		QList<QTableWidgetItem*> items = conformity_view->selectedItems();
+		if(!items.isEmpty()) {
+			int row = items.first()->row();
+			selected_conformity = conformity_view->item(row, 0)->text() + "|" + conformity_view->item(row, 1)->text();
+		}
+		RefreshConformity();
+	});
+	conformity_splitter->addWidget(conformity_view);
+	QWidget *conformity_detail = new QWidget(conformity_splitter);
+	QVBoxLayout *conformity_layout = new QVBoxLayout(conformity_detail);
+	conformity_layout->setContentsMargins(0, 6, 0, 0);
+	conformity_layout->setSpacing(6);
+	conformity_title = new QLabel(conformity_detail);
+	conformity_title->setWordWrap(true);
+	EDIScopeQtTheme::SetRole(conformity_title, "subtitle");
+	conformity_layout->addWidget(conformity_title);
+	conformity_events_view = CreateEventsTable(conformity_detail);
+	conformity_layout->addWidget(conformity_events_view, 1);
+	conformity_splitter->addWidget(conformity_detail);
+	conformity_splitter->setSizes({330, 330});
+	tabs->addTab(conformity_splitter, "Conformity (ETSI)");
+
 	// --- "FIGs" tab ---
 	figs_view = CreateTable({"FIG", "Description", "Count", "Rate", "Bytes", "Max interval", "Since start", "Last 60 s"}, tabs);
 	SetVerdictHeaderTips(figs_view, 6);
@@ -524,12 +555,19 @@ void EDIScopeQtFIGWindow::Refresh() {
 			"✓ at the nominal rate, ~ slower but not below one third of it (the minimum allowed; none for FIG 0/0), ✗ below. With " +
 			QString::number(snapshot.components) + " service components, " + capacity + ".");
 
-	// --- checks ---
-	checks_view->setRowCount((int) snapshot.checks.size());
+	// --- checks: repetition (the conformity ones in their own tab, see RefreshConformity) ---
+	int repetition_checks = 0;
+	for(const FIG_ANALYSIS_CHECK& c : snapshot.checks)
+		if(!c.conformity)
+			repetition_checks++;
+	checks_view->setRowCount(repetition_checks);
 	int select_row = -1;
+	int row = -1;
 	for(size_t i = 0; i < snapshot.checks.size(); i++) {
 		const FIG_ANALYSIS_CHECK& c = snapshot.checks[i];
-		int row = (int) i;
+		if(c.conformity)
+			continue;
+		row++;
 		SetCell(checks_view, row, 0, QString::fromStdString(c.fig), true);
 		SetCell(checks_view, row, 1, QString::fromStdString(c.usage));
 		SetCell(checks_view, row, 2, QString::fromStdString(c.requirement));
@@ -551,6 +589,7 @@ void EDIScopeQtFIGWindow::Refresh() {
 	checks_view->blockSignals(false);
 	FitColumns(checks_view);
 	RefreshDetail();
+	RefreshConformity();
 
 	// --- FIGs ---
 	figs_view->setRowCount((int) snapshot.figs.size());
@@ -631,6 +670,56 @@ void EDIScopeQtFIGWindow::ShowStandards() {
 			"<a href=\"https://github.com/YoannQueret/ediscope/blob/master/doc/fig-analysis.md\">doc/fig-analysis.md</a>");
 	box.setTextInteractionFlags(Qt::TextBrowserInteraction);
 	box.exec();
+}
+
+// the conformity checks and the events of the selected one
+void EDIScopeQtFIGWindow::RefreshConformity() {
+	int rows = 0;
+	for(const FIG_ANALYSIS_CHECK& c : snapshot.checks)
+		if(c.conformity)
+			rows++;
+	conformity_view->blockSignals(true);
+	conformity_view->setRowCount(rows);
+	int row = -1;
+	int select_row = -1;
+	const FIG_ANALYSIS_CHECK *selected = nullptr;
+	for(const FIG_ANALYSIS_CHECK& c : snapshot.checks) {
+		if(!c.conformity)
+			continue;
+		row++;
+		SetCell(conformity_view, row, 0, QString::fromStdString(c.fig), true);
+		SetCell(conformity_view, row, 1, QString::fromStdString(c.usage));
+		SetCell(conformity_view, row, 2, QString::fromStdString(c.requirement));
+		SetCell(conformity_view, row, 3, QString::number(c.events), true);
+		SetVerdictCell(conformity_view, row, 4, c.verdict);
+		SetVerdictCell(conformity_view, row, 5, c.verdict_60s);
+		if(QString::fromStdString(c.fig) + "|" + QString::fromStdString(c.usage) == selected_conformity) {
+			select_row = row;
+			selected = &c;
+		}
+	}
+	if(select_row != -1)
+		conformity_view->selectRow(select_row);
+	else
+		conformity_view->clearSelection();
+	conformity_view->blockSignals(false);
+	FitColumns(conformity_view);
+
+	if(!selected) {
+		conformity_title->setText("Select a requirement above to see its events: each finding (a series of the same one within 10 s), "
+				"or each reconfiguration. A requirement listed without any event is met.");
+		conformity_events_view->setRowCount(0);
+		return;
+	}
+	conformity_title->setText(QString::fromStdString(selected->fig + " - " + selected->usage + ": " + selected->requirement));
+	std::vector<FIG_ANALYSIS_EVENT> events;
+	for(const FIG_ANALYSIS_EVENT& e : snapshot.events)
+		if(e.fig == selected->fig && e.requirement == selected->requirement)
+			events.push_back(e);
+	conformity_events_view->blockSignals(true);
+	FillEvents(conformity_events_view, events, false);
+	FitEventColumns(conformity_events_view);
+	conformity_events_view->blockSignals(false);
 }
 
 void EDIScopeQtFIGWindow::RefreshDetail() {
