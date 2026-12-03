@@ -368,7 +368,13 @@ private:
 	Reconfiguration reconf;
 	int switches;				// reconfigurations so far
 	// MCI completeness and FIG 0/7 (doc/fig-analysis.md section 5.5)
-	std::map<uint64_t, std::vector<std::pair<int, int>>> service_refs;	// FIG 0/2 (P/D, SId) -> its components (TMId, SubChId or SCId)
+	struct ComponentRef {
+		int tmid;		// 0, 1: stream mode (id: SubChId), 3: packet mode (id: SCId)
+		int id;
+		bool primary;	// P/S
+	};
+	std::map<uint64_t, std::vector<ComponentRef>> service_refs;	// FIG 0/2 (P/D, SId) -> its components
+	std::map<uint64_t, std::pair<bool, int>> fig08_targets;	// FIG 0/8 Key(P/D, SId, SCIdS) -> (long form: SCId, else SubChId; the id)
 	std::map<int, int> packet_subchannels;	// FIG 0/3 SCId -> SubChId
 	int fig07_services;			// of the last FIG 0/7 of the current configuration (-1: none)
 	double fig07_ms;			// when

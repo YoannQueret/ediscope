@@ -429,6 +429,7 @@ without any finding is OK - it is listed as soon as it has something to evaluate
 | MCI completeness, services | 0/7 | Services: "the total number of services in the configuration" - "A receiver can use the Services field to determine if the complete MCI has been received" (clause 6.4.2) |
 | MCI completeness, components | 0/2 | every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) a FIG 0/2 refers to is signalled (clauses 6.2.1, 6.3.1, 6.3.2) |
 | MCI completeness, packet mode sub-channels | 0/14 | "Multiplexes shall signal FIG 0/14 for all sub-channels carrying packet mode service components" (clause 6.2.2); TS 101 756 annex D.2.1 |
+| MCI completeness, FIG 0/8 | 0/8 | "FIG 0/8 shall be signalled for all secondary service components, and for all primary service components which carry data applications signalled with FIG 0/13 (including PAD)" (clause 6.3.5) |
 | FIG 0/8 and 0/13 in the same CIF | 0/13 | "When the slower rate is used, the FIG 0/8 and FIG 0/13 for the same service component should be signalled in the FIBs corresponding to the same CIF" (clause 6.1) - Degraded (9.6) |
 | Database entry within 10 s | 0/6, 0/21, 0/24 | see 5.2 - Degraded (9.6) |
 
@@ -447,7 +448,12 @@ without any finding is OK - it is listed as soon as it has something to evaluate
     0/2 (16-bit and 32-bit SIds together);
   - for each service of FIG 0/2, each of its components: the sub-channel of a stream mode
     component (TMId 00, 01) has its FIG 0/1; a packet mode component (TMId 11) has its FIG 0/3, and
-    the sub-channel FIG 0/3 gives for it has its FIG 0/1 and its FIG 0/14.
+    the sub-channel FIG 0/3 gives for it has its FIG 0/1 and its FIG 0/14;
+  - each secondary component of FIG 0/2 (P/S = 0) has a FIG 0/8 of the same service (P/D, SId)
+    defining it: short form with its SubChId (stream mode), long form with its SCId (packet mode);
+  - each FIG 0/13 (P/D, SId, SCIdS) has the FIG 0/8 of its component (same SId and SCIdS) - FIG 0/8
+    being what links the SCIdS to the component, this covers the primary components carrying data
+    applications, PAD included.
 
   A condition only becomes a finding once it has held for 1056 ms in a row (the MCI comes round
   within 288 ms even at a third of its rate). Nothing is judged in the first 1056 ms of the
@@ -716,15 +722,18 @@ a shorter one allowed, only pointed out in the note of the event (5.4).
 
 ## 10. Not covered
 
-- FIG 0/4 (conditional access, MCI) and FIG types 3 to 7 are listed in the FIGs tab, without a
-  requirement.
+- **Conditional access, left out on purpose:** FIG 0/4 (MCI) and FIG type 6 are listed in the FIGs
+  tab without a requirement; the CA fields of the other FIGs (CA flag, CAId, CAOrg) are skipped, not
+  judged. FIG types 3, 4, 5 and 7 (reserved) are listed without a requirement.
 - The completeness of a database entry: which continuations a key should have can't be told (TS
   103 176: "The receiver will never know that the database is complete") - each one seen is judged
   on its recurrence (5.2).
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
-- The completeness of the MCI beyond 5.5: the service components (FIG 0/8) and user applications
-  (FIG 0/13) a configuration should have can't be told from the other FIGs.
+- The completeness of FIG 0/13: "FIG 0/13 (User application information) shall be signalled for all
+  user applications with a user application type defined in table 16" (TS 101 756 annex D.2.1),
+  but which user applications a component carries (e.g. a slideshow in the PAD) can't be told from
+  the FIC - nor, for a data component, whether its application is a registered one.
 - FIG 0/15 (emergency warning system, EN 300 401 V2.2.1 clause 8.1.7, TS 104 089): only "all
   information once per second" is checked (5.1), for the EWS signalling as a whole. The rules of
   its phases (Trigger for at least 5 s, End once per transmission frame for 2 s, Pre-trigger once

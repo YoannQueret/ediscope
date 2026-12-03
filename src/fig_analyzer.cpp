@@ -218,6 +218,7 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("mcisvc", "FIG 0/7",  "MCI completeness, services",                  "FIG 0/7 Services = the services signalled by FIG 0/2 (EN 300 401 clause 6.4.2)", B, 0);
 	AddCheck("mciref", "FIG 0/2",  "MCI completeness, components",                "every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) of FIG 0/2 signalled (EN 300 401 clauses 6.2.1, 6.3.2)", B, 0);
 	AddCheck("mcifec", "FIG 0/14", "MCI completeness, packet mode sub-channels",  "FIG 0/14 for every sub-channel carrying packet mode components (EN 300 401 clause 6.2.2)", B, 0);
+	AddCheck("mci08",  "FIG 0/8",  "MCI completeness, FIG 0/8",                   "FIG 0/8 for every secondary component and every component with FIG 0/13 (EN 300 401 clause 6.3.5)", B, 0);
 	// EN 300 401 clause 6.1: "During the six second period of the reconfiguration, the MCI that describes
 	// the next configuration (...) shall be signalled within two consecutive 96ms periods" - FIG 0/8 and
 	// 0/13 "within the one second repetition period"; judged while a reconfiguration is announced
@@ -273,6 +274,7 @@ void FIGAnalyzer::Reset() {
 	reconf = Reconfiguration();
 	switches = 0;
 	service_refs.clear();
+	fig08_targets.clear();
 	packet_subchannels.clear();
 	fig07_services = -1;
 	fig07_ms = 0;
@@ -1077,14 +1079,15 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 			if(!fits(offset, field_len))
 				break;
 			// the components: TMId, then the SubChId (stream mode) or the SCId (packet mode)
-			std::vector<std::pair<int, int>> refs;
+			std::vector<ComponentRef> refs;
 			for(int c = 0; c < number_of_comps; c++) {
 				const uint8_t *comp = data + offset + sid_len + 1 + 2 * c;
 				int tmid = comp[0] >> 6;
+				bool primary = comp[1] & 0x02;
 				if(tmid == 0 || tmid == 1)
-					refs.emplace_back(tmid, comp[1] >> 2);
+					refs.push_back({tmid, comp[1] >> 2, primary});
 				else if(tmid == 3)
-					refs.emplace_back(tmid, (comp[0] & 0x3F) << 6 | comp[1] >> 2);
+					refs.push_back({tmid, (comp[0] & 0x3F) << 6 | comp[1] >> 2, primary});
 			}
 			offset += field_len;
 			MCI(cn, "0/2", Key(pd, sid), sid_name(sid));
@@ -1165,8 +1168,12 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				break;
 			offset += field_len;
 			MCI(cn, pd ? "0/8d" : "0/8p", Key(0, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
-			if(!cn)
+			if(!cn) {
 				fig08_in_frame.insert(Key(pd, sid, scids));
+				// the component it defines: short form: SubChId (b6 Rfu), long form: SCId
+				const uint8_t *comp = data + offset - field_len + sid_len + 1;
+				fig08_targets[Key(pd, sid, scids)] = ls_flag ? std::make_pair(true, (comp[0] & 0x0F) << 8 | comp[1]) : std::make_pair(false, comp[0] & 0x3F);
+			}
 		}
 		break;
 	case 9:
@@ -2000,34 +2007,64 @@ void FIGAnalyzer::CheckCompleteness() {
 		}
 
 		// the components of each service still signalled
-		for(const std::pair<const uint64_t, std::vector<std::pair<int, int>>>& kv : service_refs) {
+		for(const std::pair<const uint64_t, std::vector<ComponentRef>>& kv : service_refs) {
 			if(!Alive("0/2", kv.first))
 				continue;
 			const std::string& service = checks["0/2"].entities[kv.first].name;
-			for(const std::pair<int, int>& ref : kv.second) {
+			bool pd = kv.first >> 48;
+			uint32_t sid = (kv.first >> 16) & 0xFFFFFFFF;
+			for(const ComponentRef& ref : kv.second) {
+				bool packet = ref.tmid == 3;
+				std::string component = (packet ? "SCId " : "SubChId ") + std::to_string(ref.id);
+
+				// FIG 0/8 "shall be signalled for all secondary service components" (EN 300 401 clause 6.3.5)
+				if(!ref.primary) {
+					checks["mci08"].evaluated = true;
+					bool defined = false;
+					for(const std::pair<const uint64_t, std::pair<bool, int>>& f8 : fig08_targets)
+						if((f8.first >> 48) == (uint64_t) pd && ((f8.first >> 16) & 0xFFFFFFFF) == sid && f8.second == std::make_pair(packet, ref.id) &&
+								Alive(pd ? "0/8d" : "0/8p", Key(0, sid, f8.first & 0xFFFF)))
+							defined = true;
+					if(!defined)
+						PendingFinding("mci08", service + ", " + component, "Secondary component without FIG 0/8", "a secondary component of FIG 0/2 (" +
+								component + ") without a FIG 0/8 defining it", holding);
+				}
+
 				checks["mciref"].evaluated = true;
-				if(ref.first == 0 || ref.first == 1) {
-					if(!Alive("0/1", Key(0, ref.second)))
-						PendingFinding("mciref", "SubChId " + std::to_string(ref.second), "Sub-channel not signalled (FIG 0/1)",
+				if(!packet) {
+					if(!Alive("0/1", Key(0, ref.id)))
+						PendingFinding("mciref", "SubChId " + std::to_string(ref.id), "Sub-channel not signalled (FIG 0/1)",
 								"referred to by FIG 0/2 of " + service + " (stream mode component)", holding);
 					continue;
 				}
-				if(!Alive("0/3", Key(0, ref.second))) {
-					PendingFinding("mciref", "SCId " + std::to_string(ref.second), "Packet mode component not signalled (FIG 0/3)",
+				if(!Alive("0/3", Key(0, ref.id))) {
+					PendingFinding("mciref", "SCId " + std::to_string(ref.id), "Packet mode component not signalled (FIG 0/3)",
 							"referred to by FIG 0/2 of " + service, holding);
 					continue;
 				}
-				std::map<int, int>::const_iterator subch = packet_subchannels.find(ref.second);
+				std::map<int, int>::const_iterator subch = packet_subchannels.find(ref.id);
 				if(subch == packet_subchannels.end())
 					continue;
 				if(!Alive("0/1", Key(0, subch->second)))
 					PendingFinding("mciref", "SubChId " + std::to_string(subch->second), "Sub-channel not signalled (FIG 0/1)",
-							"carrying SCId " + std::to_string(ref.second) + " (FIG 0/3) of " + service, holding);
+							"carrying SCId " + std::to_string(ref.id) + " (FIG 0/3) of " + service, holding);
 				checks["mcifec"].evaluated = true;
 				if(!Alive("0/14", Key(0, subch->second)))
 					PendingFinding("mcifec", "SubChId " + std::to_string(subch->second), "FEC scheme not signalled (FIG 0/14)",
-							"packet mode sub-channel, carrying SCId " + std::to_string(ref.second) + " of " + service, holding);
+							"packet mode sub-channel, carrying SCId " + std::to_string(ref.id) + " of " + service, holding);
 			}
+		}
+
+		// FIG 0/8 "for all primary service components which carry data applications signalled with FIG
+		// 0/13 (including PAD)" - FIG 0/8 being what links an SCIdS to its component: for every FIG 0/13
+		for(const std::pair<const uint64_t, Entity>& kv : checks["0/13"].entities) {
+			if(!Alive("0/13", kv.first))
+				continue;
+			bool pd = kv.first >> 48;
+			uint64_t key08 = Key(0, (kv.first >> 16) & 0xFFFFFFFF, kv.first & 0xFFFF);
+			checks["mci08"].evaluated = true;
+			if(!Alive(pd ? "0/8d" : "0/8p", key08))
+				PendingFinding("mci08", kv.second.name, "FIG 0/13 without FIG 0/8", "user application information (FIG 0/13) for a component without a FIG 0/8", holding);
 		}
 	}
 	for(std::map<std::string, double>::iterator it = pending_since.begin(); it != pending_since.end();) {
