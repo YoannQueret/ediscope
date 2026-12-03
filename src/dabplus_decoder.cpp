@@ -448,11 +448,15 @@ AACDecoderFAAD2::AACDecoderFAAD2(SubchannelSinkObserver* observer, SuperframeFor
 
 	// init decoder
 	unsigned long output_sr;
-	unsigned char output_ch;
-	long int init_result = NeAACDecInit2(handle, asc, asc_len, &output_sr, &output_ch);
+	unsigned char init_ch;
+	long int init_result = NeAACDecInit2(handle, asc, asc_len, &output_sr, &init_ch);
 	if(init_result != 0)
 		throw std::runtime_error("AACDecoderFAAD2: error while NeAACDecInit2: " + std::string(NeAACDecGetErrorMessage(-init_result)));
 
+	// the output channel count follows the superframe header (as with FDK-AAC), not the one
+	// NeAACDecInit2 reports: for HE-AAC v2 (a mono core with PS), that is 1, and the decoded frames
+	// are mono until PS data was encountered, then stereo
+	output_ch = sf_format.aac_channel_mode || sf_format.ps_flag ? 2 : 1;
 	observer->StartAudio(output_sr, output_ch);
 }
 
@@ -473,7 +477,29 @@ void AACDecoderFAAD2::DecodeFrame(uint8_t *data, size_t len) {
 	if(dec_frameinfo.bytesconsumed != len)
 		throw std::runtime_error("AACDecoderFAAD2: NeAACDecDecode did not consume all bytes");
 
-	observer->PutAudio(output_frame, dec_frameinfo.samples * 2);
+	if(dec_frameinfo.samples == 0 || dec_frameinfo.channels == 0)
+		return;
+
+	// convert the decoded frame to the announced channel count, if needed
+	if(dec_frameinfo.channels == output_ch) {
+		observer->PutAudio(output_frame, dec_frameinfo.samples * 2);
+		return;
+	}
+
+	const int16_t* in = (const int16_t*) output_frame;
+	size_t in_ch = dec_frameinfo.channels;
+	size_t frames = dec_frameinfo.samples / in_ch;
+	converted_frame.resize(frames * output_ch);
+	for(size_t i = 0; i < frames; i++) {
+		if(output_ch == 2) {
+			// mono (no PS data yet) to stereo
+			converted_frame[i * 2] = converted_frame[i * 2 + 1] = in[i * in_ch];
+		} else {
+			// downmix the first two channels to mono
+			converted_frame[i] = (int16_t) (((int32_t) in[i * in_ch] + in[i * in_ch + (in_ch > 1 ? 1 : 0)]) / 2);
+		}
+	}
+	observer->PutAudio((const uint8_t*) converted_frame.data(), converted_frame.size() * 2);
 }
 #endif
 

@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #if !(defined(EDISCOPE_AAC_FAAD2) ^ defined(EDISCOPE_AAC_FDKAAC))
 #error "You must select a AAC decoder by defining either EDISCOPE_AAC_FAAD2 or EDISCOPE_AAC_FDKAAC!"
@@ -105,6 +106,9 @@ class AACDecoderFAAD2 : public AACDecoder {
 private:
 	NeAACDecHandle handle;
 	NeAACDecFrameInfo dec_frameinfo;
+
+	unsigned char output_ch;		// announced channel count, per the superframe header
+	std::vector<int16_t> converted_frame;	// decoded frame, converted to output_ch channels
 public:
 	AACDecoderFAAD2(SubchannelSinkObserver* observer, SuperframeFormat sf_format);
 	~AACDecoderFAAD2();
