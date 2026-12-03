@@ -201,6 +201,11 @@ void FIGAnalyzer::InitChecks() {
 	AddCheck("mcisvc", "FIG 0/7",  "MCI completeness, services",                  "FIG 0/7 Services = the services signalled by FIG 0/2 (EN 300 401 clause 6.4.2)", B, 0);
 	AddCheck("mciref", "FIG 0/2",  "MCI completeness, components",                "every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) of FIG 0/2 signalled (EN 300 401 clauses 6.2.1, 6.3.2)", B, 0);
 	AddCheck("mcifec", "FIG 0/14", "MCI completeness, packet mode sub-channels",  "FIG 0/14 for every sub-channel carrying packet mode components (EN 300 401 clause 6.2.2)", B, 0);
+	// "should": a finding Degraded, not Not compliant (doc section 9.6)
+	AddCheck("0/6e10", "FIG 0/6",  "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.2.4.1)", B, 0);
+	AddCheck("0/21e10","FIG 0/21", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.4.4.1)", B, 0);
+	AddCheck("0/24e10","FIG 0/24", "Database entry within 10 s",                  "complete database entry of each key within 10 seconds (should, TS 103 176 clause 5.3.4.1)", B, 0);
+	AddCheck("0/813",  "FIG 0/13", "FIG 0/8 and 0/13 in the same CIF",            "FIG 0/8 and FIG 0/13 of a component in the FIBs of the same CIF (should, EN 300 401 clause 6.1)", B, 0);
 	checks["0/0"].no_allowance = true;
 	// "for the duration of the announcement" (EN 300 401 clause 8.1.6.2): an announcement in progress
 	// without its continuation is a fault however long it lasts, not a signalling that stopped
@@ -254,6 +259,8 @@ void FIGAnalyzer::Reset() {
 	open_findings.clear();
 	fig_in_fib = 0;
 	fib_starts_with_00 = false;
+	fig08_in_frame.clear();
+	fig13_in_frame.clear();
 	last_switch_pos = -1;
 	first_switch_ms = -1;
 	last_switch_ms = -1;
@@ -690,8 +697,11 @@ void FIGAnalyzer::ProcessFIC(const uint8_t *data, size_t len, int dlfc, int fct,
 	completeness_tf = tf;
 
 	size_t fib_count = len / 32;
+	fig08_in_frame.clear();
+	fig13_in_frame.clear();
 	for(fib_in_frame = 0; fib_in_frame < fib_count; fib_in_frame++)
 		ProcessFIB(data + fib_in_frame * 32);
+	CheckSameCIF();
 
 	CloseExpiredEvents();
 }
@@ -952,6 +962,11 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 	// the remaining FIGs: only the tuned ensemble - and for MCI, the next configuration too (C/N = 1),
 	// collected while a reconfiguration is announced (see MCI)
 	bool next_mci = ext == 1 || ext == 2 || ext == 3 || ext == 8 || ext == 13 || ext == 14;
+	// FIG 0/7 of the next configuration, while a reconfiguration is announced: checked at the switch
+	if(ext == 7 && cn && !oe && len >= 2 && reconf.announced) {
+		reconf.next07_services = data[0] >> 2;
+		reconf.next07_count = (data[0] & 0x03) << 8 | data[1];
+	}
 	if(oe || (cn && !next_mci))
 		return;
 
@@ -1113,6 +1128,8 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				break;
 			offset += field_len;
 			MCI(cn, pd ? "0/8d" : "0/8p", Key(0, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
+			if(!cn)
+				fig08_in_frame.insert(Key(pd, sid, scids));
 		}
 		break;
 	case 9:
@@ -1142,6 +1159,8 @@ void FIGAnalyzer::ProcessFIG0(const uint8_t *data, size_t len) {
 				break;
 			offset += field_len;
 			MCI(cn, "0/13", Key(pd, sid, scids), sid_name(sid) + ", SCIdS " + std::to_string(scids));
+			if(!cn)
+				fig13_in_frame.insert(Key(pd, sid, scids));
 		}
 		break;
 	case 14:
@@ -1429,6 +1448,41 @@ void FIGAnalyzer::Continuation(const std::string& check_id, uint64_t key, const 
 		// a key first seen after a reconfiguration may have come with it: awaited from then on
 		entity.wait_from_ms = std::max(last_switch_ms, 0.0);
 	}
+
+	// "The complete database entry for each database key should be transmitted within 10 seconds"
+	// (TS 103 176 clauses 5.2.4.1, 5.3.4.1, 5.4.4.1): from its start of database to each of its
+	// continuations - a continuation later than that spreads the entry over more than 10 s
+	if(entity.gaps.count && entity.removal == Removal::NONE) {
+		std::string e10 = check_id == "0/6db" ? "0/6e10" : check_id == "0/21db" ? "0/21e10" : "0/24e10";
+		checks[e10].evaluated = true;
+		double span_ms = now_ms - entity.gaps.last_ms;
+		if(span_ms > OKLimit(10000))
+			Finding(e10, entity.name, "Database entry over more than 10 s", "a continuation " + FormatInterval(span_ms) +
+					" after its start of database", false, FIGVerdict::DEGRADED);
+	}
+}
+
+// "When the slower rate is used, the FIG 0/8 and FIG 0/13 for the same service component should be
+// signalled in the FIBs corresponding to the same CIF" (EN 300 401 clause 6.1): at the end of each frame
+// (the FIBs of one CIF), each FIG 0/13 of the current configuration without the FIG 0/8 of its
+// component - if that component has a FIG 0/8, at the slower rate (not in every transmission frame)
+void FIGAnalyzer::CheckSameCIF() {
+	for(uint64_t key : fig13_in_frame) {
+		bool pd = key >> 48;
+		uint64_t key08 = Key(0, (key >> 16) & 0xFFFFFFFF, key & 0xFFFF);
+		const char *check08 = pd ? "0/8d" : "0/8p";
+		if(!Alive(check08, key08))
+			continue;
+		// FIG 0/8 sent in every transmission frame: not the slower rate
+		if(checks[check08].entities[key08].last_closed_ms <= TF_MS)
+			continue;
+		checks["0/813"].evaluated = true;
+		if(!fig08_in_frame.count(key)) {
+			const std::string& name = checks["0/13"].entities[key].name;
+			Finding("0/813", name, "FIG 0/13 without FIG 0/8 in its CIF", "FIG 0/13 in " + IndexText(frame_index, frame_modulus, frame_pos) +
+					", its FIG 0/8 in other CIFs", false, FIGVerdict::DEGRADED);
+		}
+	}
 }
 
 // --- multiplex reconfiguration (EN 300 401 clause 6.5) -----------------------------------------------------------------
@@ -1614,6 +1668,31 @@ void FIGAnalyzer::Reconfigure() {
 		event.fixed_verdict = FIGVerdict::FAIL;
 		notes.push_back(legacy);
 	}
+	// FIG 0/7 of the next configuration, in an ensemble signalling FIG 0/7: it "alternately signals the
+	// Current and Next configurations in each transmission frame" during the reconfiguration (TS 101
+	// 756 annex D.2.1) - its Count one more than the current one (EN 300 401 clause 6.4.2), its Services
+	// the services of the next configuration
+	if(fig07_count >= 0) {
+		if(reconf.next07_count < 0) {
+			if(complete) {
+				event.fixed_verdict = FIGVerdict::FAIL;
+				notes.push_back("no FIG 0/7 of the next configuration - it alternates with the current one in each transmission frame (TS 101 756 annex D.2.1)");
+			}
+		} else {
+			int expected = (fig07_count + 1) % 1024;
+			if(reconf.next07_count != expected) {
+				event.fixed_verdict = FIGVerdict::FAIL;
+				notes.push_back("next configuration's FIG 0/7 Count " + std::to_string(reconf.next07_count) + ", expected " + std::to_string(expected) +
+						" (one more than the current " + std::to_string(fig07_count) + ", EN 300 401 clause 6.4.2)");
+			}
+			std::map<std::string, std::set<uint64_t>>::const_iterator next02 = reconf.next_entities.find("0/2");
+			if(complete && next02 != reconf.next_entities.end() && (int) next02->second.size() != reconf.next07_services) {
+				event.fixed_verdict = FIGVerdict::FAIL;
+				notes.push_back("next configuration's FIG 0/7 announces " + std::to_string(reconf.next07_services) + " service(s), its FIG 0/2 signals " +
+						std::to_string(next02->second.size()));
+			}
+		}
+	}
 	if(!complete)
 		notes.push_back("next configuration not seen long enough (or with data missing) to tell what it removes: left to the usual rule");
 	else if(!complete_slow)
@@ -1754,7 +1833,7 @@ void FIGAnalyzer::CEI(const std::string& check_id, uint64_t key, const std::stri
 // A non-compliance found (doc/fig-analysis.md section 5.5): an event, Not compliant. The same finding
 // (check, entity, what) within 10 s of the previous one continues its series: one more occurrence (a
 // lasting one: one more transmission frame, its detail updated).
-FIGAnalyzer::Event& FIGAnalyzer::Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting) {
+FIGAnalyzer::Event& FIGAnalyzer::Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting, FIGVerdict verdict) {
 	checks[check_id].evaluated = true;
 	std::string key = check_id + "|" + entity + "|" + what;
 	std::map<std::string, Event*>::iterator it = open_findings.find(key);
@@ -1766,7 +1845,7 @@ FIGAnalyzer::Event& FIGAnalyzer::Finding(const std::string& check_id, const std:
 	}
 	Event& event = OpenEvent(check_id, entity, what, 0, 0, false);
 	event.fixed = true;
-	event.fixed_verdict = FIGVerdict::FAIL;
+	event.fixed_verdict = verdict;
 	event.finding = true;
 	event.lasting = lasting;
 	event.note = detail;

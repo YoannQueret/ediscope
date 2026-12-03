@@ -291,6 +291,13 @@ clause 5.2.2.1: C/N = 0 marks the **start of database** for a database key, C/N 
   next start of database), it is judged again from its next interval. A key only seen in
   continuations so far is awaited from the CEI on.
 
+- **Entry within 10 s:** "The complete database entry for each database key should be transmitted
+  within 10 seconds" (TS 103 176 clauses 5.2.4.1, 5.3.4.1, 5.4.4.1; EN 300 401 clause 8.1): a
+  period, from the start of database of a key to its last continuation. Each continuation is
+  measured from the last start of database of its key: later than 10 s (10.08 s, in whole
+  transmission frames), it is a finding (check "Database entry within 10 s", 5.5), Degraded - a
+  "should" (9.6).
+
 Not verified: that every Id of a continuation recurs within 2 minutes. Only the start of database
 of each key is measured.
 
@@ -365,6 +372,18 @@ Its verdict is OK, or Not compliant if:
 - an MCI entity of the old configuration only is still signalled (C/N = 0) within 1 s of the
   switch: the next configuration wasn't applied at the announced CIF.
 
+In an ensemble signalling FIG 0/7, its FIG 0/7 of the next configuration (C/N = 1), which
+"alternately signals the Current and Next configurations in each transmission frame" during the
+reconfiguration (TS 101 756 annex D.2.1), is collected while the reconfiguration is announced and
+checked at the switch. The reconfiguration is Not compliant too if:
+
+- no FIG 0/7 of the next configuration was seen (only when the next configuration was seen long
+  enough, see above);
+- its Count isn't one more than the Count of the current configuration (EN 300 401 clause 6.4.2,
+  modulo 1024);
+- its Services differs from the number of services of the next configuration's FIG 0/2 (when seen
+  long enough).
+
 It is judged 1 s after the switch. An announcement withdrawn before its CIF (change flags back to
 "00") is an event too, not judged - unless announced with change flags "01" or "10": Not
 compliant.
@@ -373,7 +392,7 @@ compliant.
 ### 5.5 Positions, reconfiguration counter, completeness of the MCI
 
 These requirements aren't repetition rates: each failure is a **finding**, an event Not compliant
-(check of its own, Events tab). The same finding (check, entity, what) within 10 s of the previous
+- Degraded for a recommendation, 9.6 - (check of its own, Events tab). The same finding (check, entity, what) within 10 s of the previous
 one continues its series: the event counts its occurrences ("N time(s) in" its span), or, for a
 lasting condition, shows how long it lasted ("during"). Such a check that has been evaluated
 without any finding is OK - it is listed as soon as it has something to evaluate.
@@ -386,6 +405,8 @@ without any finding is OK - it is listed as soon as it has something to evaluate
 | MCI completeness, services | 0/7 | Services: "the total number of services in the configuration" - "A receiver can use the Services field to determine if the complete MCI has been received" (clause 6.4.2) |
 | MCI completeness, components | 0/2 | every sub-channel (FIG 0/1) and packet mode component (FIG 0/3) a FIG 0/2 refers to is signalled (clauses 6.2.1, 6.3.1, 6.3.2) |
 | MCI completeness, packet mode sub-channels | 0/14 | "Multiplexes shall signal FIG 0/14 for all sub-channels carrying packet mode service components" (clause 6.2.2); TS 101 756 annex D.2.1 |
+| FIG 0/8 and 0/13 in the same CIF | 0/13 | "When the slower rate is used, the FIG 0/8 and FIG 0/13 for the same service component should be signalled in the FIBs corresponding to the same CIF" (clause 6.1) - Degraded (9.6) |
+| Database entry within 10 s | 0/6, 0/21, 0/24 | see 5.2 - Degraded (9.6) |
 
 - **Positions:** every FIG 0/0 and FIG 0/7 is checked, whatever its C/N flag (FIG 0/7 alternates
   current and next configuration at its position during a reconfiguration). The transmission frame
@@ -409,6 +430,11 @@ without any finding is OK - it is listed as soon as it has something to evaluate
   analysis, in the 1056 ms after a reconfiguration, or with missing data (3.3) in the last 1056 ms.
   An entity merely slow is judged by its own periodic check; completeness finds those never sent,
   or no longer.
+- **FIG 0/8 and 0/13 in the same CIF:** at the end of each frame (the three FIBs of one CIF), each
+  FIG 0/13 of the current configuration is checked against the FIG 0/8 of its component (same P/D,
+  SId, SCIdS) in that frame - if the component has a FIG 0/8 still signalled, at the slower rate:
+  its last interval longer than one transmission frame (a FIG 0/8 sent in every transmission frame
+  isn't at the slower rate).
 
 ## 6. Bursts
 
@@ -657,6 +683,13 @@ current configuration's (its alternation with the next one, 7.2). Their position
 (5.5).
 
 
+### 9.6 "Should": Degraded
+
+A finding on a recommendation ("should": the database entry within 10 s, FIG 0/8 and 0/13 in the
+same CIF) is Degraded, not Not compliant - the requirement isn't met, but it isn't mandatory. The
+lead time of a reconfiguration is the exception: "although a shorter period is permissible" makes
+a shorter one allowed, only pointed out in the note of the event (5.4).
+
 ## 10. Not covered
 
 - FIG 0/4 (conditional access, MCI) and FIG types 3 to 7 are listed in the FIGs tab, without a
@@ -668,13 +701,7 @@ current configuration's (its alternation with the next one, 7.2). Their position
 - Labels and FIGs of other ensembles (FIG 1 with its bit b3 set, which was the OE flag in EN 300
   401 V1).
 - The completeness of the MCI beyond 5.5: the service components (FIG 0/8) and user applications
-  (FIG 0/13) a configuration should have can't be told from the other FIGs; the next
-  configuration's FIG 0/7 (its Services and Count) isn't checked.
-- "The complete database entry for each key should generally be transmitted within 10 seconds"
-  (EN 300 401 clause 8.1, TS 103 176 clause 5): a period from the start of database to its last
-  continuation, not measured.
-- FIG 0/8 and FIG 0/13 of a same component "in the FIBs corresponding to the same CIF" (EN 300 401
-  clause 6.1).
+  (FIG 0/13) a configuration should have can't be told from the other FIGs.
 - FIG 0/15 (emergency warning system, EN 300 401 V2.2.1 clause 8.1.7, TS 104 089): only "all
   information once per second" is checked (5.1), for the EWS signalling as a whole. The rules of
   its phases (Trigger for at least 5 s, End once per transmission frame for 2 s, Pre-trigger once

@@ -272,6 +272,8 @@ private:
 		double next_first_ms = -1;	// when MCI of the next configuration was first seen
 		std::map<std::string, std::set<uint64_t>> next_entities;	// check -> entities of the next configuration (MCI with C/N = 1)
 		int legacy_flags = 0;		// change flags "01" (bit 1) and "10" (bit 2) seen: no longer allowed in transmission
+		int next07_services = -1;	// FIG 0/7 of the next configuration (C/N = 1): Services and Count (-1: not seen)
+		int next07_count = -1;
 		std::string note;			// findings while announced
 	};
 
@@ -373,6 +375,8 @@ private:
 	int64_t completeness_tf;	// transmission frame of the last completeness check
 	std::map<std::string, double> pending_since;	// finding key -> since when its condition holds
 	std::map<std::string, Event*> open_findings;	// finding key -> its event, while a series
+	std::set<uint64_t> fig08_in_frame;	// FIG 0/8 / FIG 0/13 of the current configuration in the current frame: Key(P/D, SId, SCIdS)
+	std::set<uint64_t> fig13_in_frame;
 	size_t fig_in_fib;			// the FIG being analysed: its number in its FIB (from 0)
 	bool fib_starts_with_00;	// the FIB being analysed starts with FIG 0/0
 	int64_t last_switch_pos;	// frame position of the last reconfiguration (-1: none)
@@ -393,7 +397,8 @@ private:
 	void ReconfigurationWithdrawn();
 	void Reconfigure();
 	void CEI(const std::string& check_id, uint64_t key, const std::string& name);
-	Event& Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting);
+	Event& Finding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, bool lasting, FIGVerdict verdict = FIGVerdict::FAIL);
+	void CheckSameCIF();
 	void PendingFinding(const std::string& check_id, const std::string& entity, const std::string& what, const std::string& detail, std::set<std::string>& holding);
 	bool Alive(const std::string& check_id, uint64_t key) const;
 	void CheckPositions(const uint8_t *data, size_t len);
