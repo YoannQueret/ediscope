@@ -1,0 +1,143 @@
+/*
+    EDIScope - DAB+/EDI diagnostic player
+    Copyright (C) 2025-2026 Yoann Queret
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef STATIONS_MONITOR_H_
+#define STATIONS_MONITOR_H_
+
+#include <stdint.h>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "ensemble_player.h"
+#include "pad_decoder.h"
+
+
+// --- STATION_STATE -----------------------------------------------------------------
+// what the Stations window shows of one station, as decoded so far
+struct STATION_STATE {
+	bool format_known = false;
+	AUDIO_SERVICE_FORMAT format;
+
+	// the peak of each channel (dBFS) since the previous GetState - empty if no audio was decoded
+	// meanwhile
+	std::vector<double> levels_dbfs;
+
+	// bumped on every change: GetState only copies the label/slide when they differ from the
+	// caller's (0: none yet)
+	unsigned long dl_serial = 0;
+	DL_STATE dl;
+	unsigned long slide_serial = 0;
+	MOT_FILE slide;
+};
+
+
+// --- STATION_CONFIG -----------------------------------------------------------------
+struct STATION_CONFIG {
+	AUDIO_SERVICE audio_service;
+	// the X-PAD application type of its slideshow (FIG 0/13), -1 if none: without it, the slides
+	// are not decoded (see PADDecoder::SetMOTAppType)
+	int sls_app_type = -1;
+};
+
+
+// --- StationsMonitor -----------------------------------------------------------------
+// decodes several audio services at once, independently of the one selected (which alone is
+// played): their audio (for its level only), Dynamic Label and slideshow. Fed every sub-channel by
+// the ensemble player (see SubchannelMonitor) - the data is only queued there, and decoded on this
+// monitor's own thread, so the decoding of the selected service is never held up by it
+class StationsMonitor : public SubchannelMonitor {
+private:
+	class Station : SubchannelSinkObserver, PADDecoderObserver {
+	private:
+		AUDIO_SERVICE audio_service;
+		bool loose;
+		int sls_app_type;
+		std::unique_ptr<SubchannelSink> dec;
+		std::unique_ptr<PADDecoder> pad_decoder;
+		int channels;
+		std::vector<double> peaks_dbfs;	// since the previous TakeState
+		STATION_STATE state;
+
+		// SubchannelSinkObserver
+		void FormatChange(const AUDIO_SERVICE_FORMAT& format) override;
+		void StartAudio(int samplerate, int channels) override;
+		void PutAudio(const uint8_t *data, size_t len) override;
+		void ProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t *fpad_data) override;
+
+		// PADDecoderObserver
+		void PADChangeDynamicLabel(const DL_STATE& dl) override;
+		void PADChangeSlide(const MOT_FILE& slide) override;
+	public:
+		Station(const AUDIO_SERVICE& audio_service, bool loose);
+
+		const AUDIO_SERVICE& GetAudioService() const {return audio_service;}
+		void SetSLSAppType(int sls_app_type);
+		// starts decoding from scratch (a new source): no format, label or slide any more
+		void Reset();
+		void Feed(const uint8_t *data, size_t len) {if(dec) dec->Feed(data, len);}
+		void TakeState(STATION_STATE& state);
+		bool GetSlide(MOT_FILE& slide) const;
+	};
+
+	bool loose;
+
+	// the stations, by sub-channel - also locked while one is decoding
+	std::mutex stations_mutex;
+	std::map<int, std::unique_ptr<Station>> stations;
+
+	// the data waiting to be decoded, of the stations' sub-channels only
+	std::mutex queue_mutex;
+	std::condition_variable queue_cv;
+	std::set<int> monitored_subchids;
+	std::deque<std::pair<int, std::vector<uint8_t>>> queue;
+	size_t queue_bytes;
+	bool queue_overflow;	// reported once until the queue has room again
+	bool running;
+	std::thread thread;
+
+	void Run();
+public:
+	StationsMonitor(bool loose);
+	~StationsMonitor();
+
+	// the decoding thread - nothing is queued while it is stopped
+	void Start();
+	void Stop();
+
+	// the stations to decode (UI thread): a station kept keeps its decoding state, a new one starts
+	// from scratch
+	void SetStations(const std::vector<STATION_CONFIG>& configs);
+	// drops the queued data and every station's decoding state (UI thread; a new source)
+	void Reset();
+	// false: not a station; state's dl/slide are only replaced when their serial changed
+	bool GetState(int subchid, STATION_STATE& state);
+	// the last slide of a station - false if none yet
+	bool GetSlide(int subchid, MOT_FILE& slide);
+
+	// SubchannelMonitor (player thread)
+	void FeedSubchannel(int subchid, const uint8_t *data, size_t len) override;
+};
+
+#endif /* STATIONS_MONITOR_H_ */
