@@ -17,8 +17,8 @@ etc.).
   multicast) EDI source from the source box (with PFT/Reed-Solomon FEC
   fragment reassembly handled transparently). The last 20 sources
   successfully connected to are remembered, the connection is
-  re-established automatically if it drops, and a different mux can be
-  chosen at any time without restarting. See
+  re-established automatically if it drops or stops delivering data, and
+  a different mux can be chosen at any time without restarting. See
   [EDI network input](#edi-network-input).
 
 * **Real-time EDI timestamp pacing and diagnostics.** Each EDI frame's
@@ -27,16 +27,27 @@ etc.).
   stream as fast as it arrives), and the current **margin delay** (how
   far ahead of schedule the network is actually delivering frames) is
   shown live, with the mux's `TIST@FCT0` configuration value available
-  as a tooltip. See [EDI timing diagnostics](#edi-timing-diagnostics).
+  as a tooltip, and its evolution over the last 3 hours on a graph. See
+  [EDI timing diagnostics](#edi-timing-diagnostics).
 
 * **Live ensemble/service monitoring.** A sortable **services table**
-  (SubChId, SID, ECC, label, short label, CUs, protection, bit rate,
-  format/samplerate/audio mode, language, PTY, SPI and RadioDNS
-  availability), a **CU occupancy bar** (864 CUs/CIF) with click-to-play,
-  a live **ECC → country** lookup, the connection state and the FIB CRC
-  errors in the status bar, and automatic removal of services that
-  disappear from FIG 0/2. See
-  [Services table and CU bar](#services-table-and-cu-bar).
+  (SubChId, SID, ECC, label, short label, CUs, protection, bit rate, PAD
+  bit rate, format/samplerate/audio mode, language, PTY), a **CU
+  occupancy bar** (864 CUs/CIF) with click-to-play, a live **ECC →
+  country** lookup, the connection state and the FIB CRC errors in the
+  status bar, and automatic removal of services that disappear from FIG
+  0/2. See [Services table and CU bar](#services-table-and-cu-bar).
+
+* **Stations.** Every audio service of the ensemble at a glance: label,
+  audio mode, bit rate, PAD, sample rate, level meter, Dynamic Label and
+  slide - decoded all the time, so nothing is missing when the window is
+  opened; a click plays a station. See [Stations](#stations).
+
+* **PAD bit rate and conformance.** The PAD of every service is
+  measured - its capacity, and what it carries: Dynamic Label, MOT
+  (slideshow), other - and graphed over the last 5 minutes; PAD encoding
+  faults that make a conformant receiver lose data (ETSI EN 300 401, TS
+  102 563) are flagged. See [PAD](#pad).
 
 * **FIG analysis.** The repetition of every FIG is measured - per entity:
   each sub-channel, service, linkage set, frequency entry, label... - and
@@ -166,7 +177,7 @@ Start EDIScope from the applications menu (or run `ediscope`) and choose
 a source in the source box (see below).
 
 The **Tools** menu opens the Links, RadioDNS, SPI / EPG, Announcements,
-MNSC and FIG Analysis windows. Up to three of them can also be given a
+MNSC, FIG Analysis and Stations windows. Up to three of them can also be given a
 shortcut button in the toolbar. They are independent windows: they can
 be maximised or minimised, and go below the main window.
 
@@ -185,7 +196,10 @@ In the source box, enter an EDI URI and click "Connect" (or press Enter):
 PFT fragments (ETSI TS 102 821 Annex B), if used by the sender, are
 reassembled transparently, including Reed-Solomon FEC correction of
 missing fragments. If a TCP connection drops (e.g. the mux restarts),
-EDIScope reconnects by itself every 5 seconds.
+EDIScope reconnects by itself every 5 seconds. A TCP connection that
+stays open but delivers no complete frame for 5 seconds (the sender
+stalled, or the connection left half-open by a network outage) is
+closed and re-established right away.
 
 The last 20 sources successfully connected to - those from which at
 least one frame was received, so a mistyped one never ends up there -
@@ -220,6 +234,13 @@ tooltip shows the `TIST@FCT0` value observed on the wire (the
 fractional-second part of the timestamp at FCT 0), letting you verify a
 mux's `tist_at_fct0` configuration directly from the stream.
 
+Clicking the margin opens its graph over the last 3 hours, from now
+(left) to 3 hours ago (right): every value over the last minute, then
+one average per minute up to 30 minutes ago, then one per 5 minutes -
+each with the band between the minimum and maximum of its period. It is
+recorded from the moment the source is started, whether the graph is
+open or not.
+
 
 ### Clock accuracy on Windows
 
@@ -240,9 +261,9 @@ The services table lists every service currently in the ensemble
 short label, CUs, protection, bit rate, format/samplerate/audio mode,
 language, PTY), sortable by any column. Data-only sub-channels (e.g. an
 EPG) are listed too, in italics, so that their CUs are accounted for.
-The "SPI/SI", "SPI/PI" and "rDNS" columns mark whether SPI has Service
-Information or at least one day of Programme Information for the
-service, and whether its RadioDNS resolution succeeded.
+The "PAD" column shows each audio service's PAD bit rate, averaged over
+10 seconds, with a warning in front of it if its PAD is not conformant
+(see [PAD](#pad)).
 
 Below it, the CU occupancy bar shows all 864 CUs/CIF, one block per
 sub-channel (the selected service's outlined, data sub-channels
@@ -252,6 +273,62 @@ service is being recorded, so it can't be switched away from by mistake.
 
 Services and sub-channels that disappear from FIG 0/2 are automatically
 removed after a timeout, rather than lingering forever.
+
+
+### Stations
+
+The "Stations" window shows every audio service of the ensemble as a
+tile: its label, audio mode, bit rate, PAD bit rate (over the last
+second), sample rate, level meter, Dynamic Label and last slide
+(hovering it shows the slide at full size). A click on a tile plays the
+station - its last slide is shown right away in the main window - and a
+second click stops it.
+
+The Dynamic Label, slides, audio format and PAD of every station are
+decoded all the time, from the moment a source is started, so nothing
+is missing when the window is opened. Their audio is only decoded (for
+the level meters) while the window is shown.
+
+
+### PAD
+
+The PAD (Programme Associated Data) of every audio service is measured
+from its audio: its capacity, F-PAD included, and what it carries -
+Dynamic Label (DL Plus included), MOT (slideshow, with its data group
+length indicators) and other (F-PAD, contents indicators, other
+applications); the rest up to the capacity is padding. For a DAB+
+service the capacity is the PAD field of each AU; for a DAB (MP2)
+service, the room an encoder reserves can't be told apart from the
+audio, so only what is announced counts.
+
+It is shown in the "PAD" column of the services table (averaged over 10
+seconds), on each tile of the Stations window (over the last second),
+and on a graph over the last 5 minutes: every value (about one per
+second), the capacity as a line over the stacked Dynamic Label, MOT and
+other, with the current value, averages and maximum. The graph is opened
+from the icon next to the Dynamic Label title (the selected service), or
+from the icon next to "PAD" on a station's tile (without playing it).
+
+The PAD is also checked against the standards; a fault is shown by a
+warning in front of the PAD bit rate, in the services table and on the
+Stations tiles (if seen in the last 10 seconds) - a click on it opens
+the graph, which describes it (over the last 5 minutes, with the
+standard's text):
+
+* **X-PAD continued without contents indicators**, though its length
+  changed - e.g. after an AU without PAD. ETSI EN 300 401 clause 7.4.2.1
+  allows omitting the contents indicator list only if "the length of the
+  X-PAD field is the same as in the previous DAB audio frame or DAB+
+  audio AU" (an AU without PAD counts as one without X-PAD, ETSI TS 102
+  563 clause 5.4.3);
+* **DAB+: X-PAD length not as announced** - the length given by the
+  contents indicators differs from the PAD field's, so that a decoder
+  "shall discard the X-PAD field" (ETSI TS 102 563 clause 5.4.3).
+
+Either way a conformant receiver loses what the PAD carries - e.g. a
+Dynamic Label or slides that are never shown - and so does EDIScope,
+which decodes the PAD by the standard. After an AU with a CRC error or a
+lost superframe, the next X-PAD is not checked against the one before.
 
 
 ### FIG analysis
