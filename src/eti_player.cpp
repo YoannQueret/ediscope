@@ -129,9 +129,7 @@ void ETIPlayer::DecodeFrame(const uint8_t *eti_frame) {
 				subch_bytes = bytes;
 			}
 
-			std::map<int,SubchannelSink*>::const_iterator sink_it = data_sinks.find(scid);
-			if(sink_it != data_sinks.end() && sink_it->second)
-				sink_it->second->Feed(eti_frame + cur_offset, bytes);
+			FeedDataSinks(scid, eti_frame + cur_offset, bytes);
 
 			cur_offset += bytes;
 		}

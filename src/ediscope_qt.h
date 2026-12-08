@@ -56,6 +56,8 @@
 #include "ediscope_qt_fig.h"
 #include "ediscope_qt_announcements.h"
 #include "ediscope_qt_mnsc.h"
+#include "ediscope_qt_stations.h"
+#include "stations_monitor.h"
 #include "ediscope_qt_image_archive.h"
 #include "ediscope_qt_margin.h"
 #include "mnsc_decoder.h"
@@ -241,6 +243,18 @@ private:
 	QAction *action_mnsc;
 	EDIScopeQtMNSCWindow *mnsc_window;
 	void OnMNSCToggled(bool checked);
+
+	// every audio service decoded at once - only while the window is open
+	StationsMonitor *stations_monitor;
+	bool stations_running;	// the monitor is fed by the ensemble player
+	QPushButton *btn_stations;
+	QAction *action_stations;
+	EDIScopeQtStationsWindow *stations_window;
+	void OnStationsToggled(bool checked);
+	void StartStations();
+	void StopStations();
+	// the window's stations, as the services table lists them (if it is open)
+	void UpdateStations();
 
 	// saving of every image received (slides, SPI and RadioDNS logos), as set in the settings
 	EDIScopeQtImageArchive image_archive;

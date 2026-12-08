@@ -151,9 +151,9 @@ void EDIScopeQtLevelMeter::paintEvent(QPaintEvent* /*event*/) {
 		// colour zones (broadcast VU meter convention), revealed up to the current level
 		painter.save();
 		painter.setClipRect(QRectF(x, bottom - px_from_bottom(levels_dbfs[ch]), bar_width, px_from_bottom(levels_dbfs[ch])));
-		painter.fillRect(QRectF(x, bottom - px_from_bottom(-12.0), bar_width, px_from_bottom(-12.0)), QColor("#40bf40"));
-		painter.fillRect(QRectF(x, bottom - px_from_bottom(-3.0), bar_width, px_from_bottom(-3.0) - px_from_bottom(-12.0)), QColor("#e6cc26"));
-		painter.fillRect(QRectF(x, TOP_MARGIN, bar_width, height - px_from_bottom(-3.0)), QColor("#d93333"));
+		painter.fillRect(QRectF(x, bottom - px_from_bottom(zone_mid_dbfs), bar_width, px_from_bottom(zone_mid_dbfs)), QColor(zone_low));
+		painter.fillRect(QRectF(x, bottom - px_from_bottom(zone_high_dbfs), bar_width, px_from_bottom(zone_high_dbfs) - px_from_bottom(zone_mid_dbfs)), QColor(zone_mid));
+		painter.fillRect(QRectF(x, TOP_MARGIN, bar_width, height - px_from_bottom(zone_high_dbfs)), QColor(zone_high));
 		painter.restore();
 
 		// peak-hold marker: highest level reached in the last 2 seconds

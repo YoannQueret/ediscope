@@ -30,6 +30,7 @@ EnsemblePlayer::EnsemblePlayer(AudioOutputType audio_output_type, bool disable_i
 	this->observer = observer;
 
 	dec = nullptr;
+	subchannel_monitor = nullptr;
 	out = nullptr;
 	audio_channels = 1;
 	audio_samplerate = 0;
@@ -106,6 +107,19 @@ void EnsemblePlayer::AddDataSink(int subchid, SubchannelSink *sink) {
 void EnsemblePlayer::RemoveDataSink(int subchid) {
 	std::lock_guard<std::mutex> lock(data_sinks_mutex);
 	data_sinks.erase(subchid);
+}
+
+void EnsemblePlayer::SetSubchannelMonitor(SubchannelMonitor *monitor) {
+	std::lock_guard<std::mutex> lock(data_sinks_mutex);
+	subchannel_monitor = monitor;
+}
+
+void EnsemblePlayer::FeedDataSinks(int subchid, const uint8_t *data, size_t len) {
+	std::map<int,SubchannelSink*>::const_iterator sink_it = data_sinks.find(subchid);
+	if(sink_it != data_sinks.end() && sink_it->second)
+		sink_it->second->Feed(data, len);
+	if(subchannel_monitor)
+		subchannel_monitor->FeedSubchannel(subchid, data, len);
 }
 
 void EnsemblePlayer::ProcessFrame(const uint8_t *data) {

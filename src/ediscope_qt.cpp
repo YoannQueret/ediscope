@@ -255,6 +255,8 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 	fic_decoder = new FICDecoder(this, options.disable_dyn_fic_msgs);
 	pad_decoder = new PADDecoder(this, options.loose);
 	mnsc_decoder = new MNSCDecoder(this);
+	stations_monitor = new StationsMonitor(options.loose);
+	stations_running = false;
 
 	image_archive.SetSettings(EDIScopeQtImageArchive::Load(this->options.recordings_path));
 
@@ -318,6 +320,7 @@ EDIScopeQt::~EDIScopeQt() {
 	delete fig_window;
 	delete ann_window;
 	delete mnsc_window;
+	delete stations_window;
 	delete margin_window;
 
 	// signal every worker thread to stop up front, before blocking on any single one of them
@@ -334,6 +337,7 @@ EDIScopeQt::~EDIScopeQt() {
 	delete ensemble_player;
 
 	// the player (which fed it) is gone already
+	delete stations_monitor;
 	delete spi_demux;
 	delete spi_mot_decoder;
 
@@ -369,6 +373,8 @@ void EDIScopeQt::InitMenus() {
 	action_mnsc->setCheckable(true);
 	action_fig = menu_tools->addAction("&FIG Analysis");
 	action_fig->setCheckable(true);
+	action_stations = menu_tools->addAction("S&tations");
+	action_stations->setCheckable(true);
 
 	QMenu *menu_record = menuBar()->addMenu("&Record");
 	action_record_service = menu_record->addAction("Record current &service", this, &EDIScopeQt::StartServiceRecording);
@@ -502,6 +508,14 @@ QWidget* EDIScopeQt::InitToolBar() {
 	connect(btn_fig, &QPushButton::toggled, action_fig, &QAction::setChecked);
 	connect(action_fig, &QAction::triggered, btn_fig, &QPushButton::setChecked);
 	shortcut_actions["fig"] = toolbar->addWidget(btn_fig);
+
+	btn_stations = new QPushButton("Stations", toolbar);
+	btn_stations->setCheckable(true);
+	btn_stations->setToolTip("Every audio service at once: audio format, level, Dynamic Label and slide - decoded while the window is open");
+	connect(btn_stations, &QPushButton::toggled, this, &EDIScopeQt::OnStationsToggled);
+	connect(btn_stations, &QPushButton::toggled, action_stations, &QAction::setChecked);
+	connect(action_stations, &QAction::triggered, btn_stations, &QPushButton::setChecked);
+	shortcut_actions["stations"] = toolbar->addWidget(btn_stations);
 	ApplyToolbarShortcuts();
 
 	QWidget *spacer = new QWidget(toolbar);
@@ -623,6 +637,7 @@ void EDIScopeQt::InitWidgets() {
 		GetSelectedService(service);
 		SetService(service);
 		cu_bar->SetSelectedSubchId(service.audio_service.subchid);
+		stations_window->SetSelected(service.IsPrimary() ? service.sid : LISTED_SERVICE::sid_none);
 	});
 	panel_services->BodyLayout()->addWidget(services_view, 1);
 
@@ -729,6 +744,23 @@ void EDIScopeQt::InitWidgets() {
 
 	mnsc_window = new EDIScopeQtMNSCWindow(this);
 	connect(mnsc_window, &EDIScopeQtMNSCWindow::Closed, this, [this]() {btn_mnsc->setChecked(false);});
+
+	stations_window = new EDIScopeQtStationsWindow(this, stations_monitor);
+	connect(stations_window, &EDIScopeQtStationsWindow::Closed, this, [this]() {btn_stations->setChecked(false);});
+	connect(stations_window, &EDIScopeQtStationsWindow::StationClicked, this, [this](int sid) {
+		// the same selection as the services table's - not while it can't be changed (a recording)
+		if(!services_view->isEnabled())
+			return;
+		// the station playing: stopped, as with the toolbar's stop button
+		LISTED_SERVICE selected;
+		if(GetSelectedService(selected) && selected.sid == sid && selected.IsPrimary()) {
+			services_view->selectionModel()->clearSelection();
+			return;
+		}
+		int row = services_model->Find(sid, LISTED_SERVICE::scids_none);
+		if(row != -1)
+			SelectSourceRow(row);
+	});
 
 	ann_window = new EDIScopeQtAnnouncementsWindow(this);
 	connect(ann_window, &EDIScopeQtAnnouncementsWindow::Closed, this, [this]() {btn_ann->setChecked(false);});
@@ -980,6 +1012,7 @@ void EDIScopeQt::OnServicesHeaderClicked(int column) {
 	services_proxy->sort(column, order);
 	services_view->horizontalHeader()->setSortIndicatorShown(true);
 	services_view->horizontalHeader()->setSortIndicator(column, order);
+	UpdateStations();	// in the same order
 }
 
 bool EDIScopeQt::GetSelectedService(LISTED_SERVICE& service) const {
@@ -1103,6 +1136,15 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 	if(service.HasSLS() && (audio_service_changed || slideshow->IsEmptySlide())) {
 		slideshow->AwaitSlide();
 		pad_decoder->SetMOTAppType(service.sls_app_type);
+
+		// the Stations window has decoded this service's slides all along: its last one is shown
+		// right away (as if just received), rather than only once the next one is received in full
+		MOT_FILE slide;
+		if(audio_service_changed && stations_running && stations_monitor->GetSlide(service.audio_service.subchid, slide)) {
+			slideshow->UpdateSlide(slide);
+			if(!ensemble.IsNone())
+				image_archive.SaveSlide(ensemble.eid, (uint32_t) service.sid, slide);
+		}
 	}
 }
 
@@ -1293,6 +1335,8 @@ void EDIScopeQt::EnsureEnsemblePlayer(const std::string& format) {
 	if(options.source_format == format)
 		return;
 
+	if(stations_running)
+		ensemble_player->SetSubchannelMonitor(nullptr);
 	delete ensemble_player;
 
 	options.source_format = format;
@@ -1300,6 +1344,9 @@ void EDIScopeQt::EnsureEnsemblePlayer(const std::string& format) {
 		ensemble_player = new ETIPlayer(audio_output_type, options.disable_int_catch_up, this);
 	else
 		ensemble_player = new EDIPlayer(audio_output_type, options.disable_int_catch_up, this);
+
+	if(stations_running)
+		ensemble_player->SetSubchannelMonitor(stations_monitor);
 
 	// preserve mute/volume across the swap
 	slider_volume->setEnabled(ensemble_player->HasAudioVolumeControl());
@@ -1393,6 +1440,7 @@ void EDIScopeQt::StopEnsembleSource() {
 	oe_asw_clusters.clear();
 	ann_window->Clear();
 	mnsc_window->Clear();
+	stations_window->Clear();	// no frame is being decoded any more (see Flush above)
 	known_subchannels.clear();
 	known_data_service_sids.clear();
 	margin_history.clear();
@@ -1405,6 +1453,7 @@ void EDIScopeQt::StopEnsembleSource() {
 	UpdateEnsembleDisplay();
 	UpdateAlarm();
 	UpdateCUBar();
+	UpdateStations();
 	ensemble_player->StopAudio();
 
 	// position progress only applies to a file source
@@ -1949,7 +1998,7 @@ void EDIScopeQt::ShowSettings() {
 	QStringList current = ToolbarShortcuts();
 	std::vector<std::pair<QString, QCheckBox*>> boxes;
 	for(const std::pair<const char*, const char*>& tool : std::vector<std::pair<const char*, const char*>>{
-			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}}) {
+			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"}}) {
 		QCheckBox *box = new QCheckBox(tool.second, &dialog);
 		box->setChecked(current.contains(tool.first));
 		layout->addWidget(box);
@@ -2027,6 +2076,7 @@ void EDIScopeQt::ApplyTheme(EDIScopeQtTheme::Theme theme) {
 	fig_window->ApplyTheme();
 	ann_window->ApplyTheme();
 	mnsc_window->ApplyTheme();
+	stations_window->ApplyTheme();
 }
 
 QStringList EDIScopeQt::ToolbarShortcuts() {
@@ -2375,6 +2425,65 @@ void EDIScopeQt::ArchiveRDNSLogos(int eid, int sid, const RDNS_RESULT& result) {
 }
 
 
+// --- Stations window -----------------------------------------------------------------
+void EDIScopeQt::OnStationsToggled(bool checked) {
+	if(!checked) {
+		stations_window->hide();
+		StopStations();
+		return;
+	}
+	stations_window->AlignToParent();
+	StartStations();
+	stations_window->show();
+	stations_window->raise();
+}
+
+void EDIScopeQt::StartStations() {
+	if(stations_running)
+		return;
+	stations_running = true;
+	UpdateStations();
+	LISTED_SERVICE selected;
+	stations_window->SetSelected(GetSelectedService(selected) && selected.IsPrimary() ? selected.sid : LISTED_SERVICE::sid_none);
+	stations_monitor->Start();
+	ensemble_player->SetSubchannelMonitor(stations_monitor);
+}
+
+void EDIScopeQt::StopStations() {
+	if(!stations_running)
+		return;
+	stations_running = false;
+	ensemble_player->SetSubchannelMonitor(nullptr);
+	stations_monitor->Stop();
+	// opened again later, it starts from scratch: what it showed would be outdated by then
+	stations_window->Clear();
+}
+
+void EDIScopeQt::UpdateStations() {
+	if(!stations_running)
+		return;
+
+	// the audio services (primary components), in the order the services table shows them
+	std::vector<EDIScopeQtStationsWindow::STATION_INFO> stations;
+	for(int row = 0; row < services_proxy->rowCount(); row++) {
+		QModelIndex source = services_proxy->mapToSource(services_proxy->index(row, 0));
+		if(!source.isValid())
+			continue;
+		const LISTED_SERVICE& service = services_model->At(source.row());
+		if(!service.is_audio || !service.IsPrimary() || service.audio_service.IsNone())
+			continue;
+		EDIScopeQtStationsWindow::STATION_INFO station;
+		station.sid = service.sid;
+		station.audio_service = service.audio_service;
+		station.sls_app_type = service.sls_app_type;
+		station.label = QString::fromStdString(FICDecoder::ConvertLabelToUTF8(service.label, nullptr));
+		station.bitrate_kbps = !service.subchannel.IsNone() && !service.subchannel.pl.empty() ? service.subchannel.bitrate : 0;
+		stations.push_back(station);
+	}
+	stations_window->SetStations(stations);
+}
+
+
 // --- MNSC window -----------------------------------------------------------------
 void EDIScopeQt::OnMNSCToggled(bool checked) {
 	if(!checked) {
@@ -2556,6 +2665,7 @@ void EDIScopeQt::closeEvent(QCloseEvent *event) {
 	fig_window->hide();
 	ann_window->hide();
 	mnsc_window->hide();
+	stations_window->hide();
 	if(margin_window)
 		margin_window->hide();
 	QMetaObject::invokeMethod(qApp, []() {QCoreApplication::exit(0);}, Qt::QueuedConnection);
@@ -2775,6 +2885,7 @@ void EDIScopeQt::OnChangeService(const LISTED_SERVICE& new_service) {
 	if(rdns_window->isVisible())
 		rdns_window->SetServices(BuildRDNSServiceList());
 	UpdateAnnouncementServices();
+	UpdateStations();
 }
 
 void EDIScopeQt::OnRemoveService(const fic_service_id_t& id) {
@@ -2801,6 +2912,7 @@ void EDIScopeQt::OnRemoveService(const fic_service_id_t& id) {
 	if(rdns_window->isVisible())
 		rdns_window->SetServices(BuildRDNSServiceList());
 	UpdateAnnouncementServices();
+	UpdateStations();
 }
 
 void EDIScopeQt::OnChangeSPIService(int subchid, int address, bool fec) {

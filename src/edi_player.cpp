@@ -424,12 +424,11 @@ void EDIPlayer::PlaybackFrame(const uint8_t *edi_frame) {
 			const uint8_t *subch_data = tag_value + 3;
 			size_t subch_bytes = (tag_len / 8) - 3;
 
-			// independent data_sinks (e.g. SPI) are fed regardless of the selected audio service
+			// independent data_sinks (e.g. SPI) and the sub-channel monitor are fed regardless of the
+			// selected audio service
 			{
 				std::lock_guard<std::mutex> data_lock(data_sinks_mutex);
-				std::map<int,SubchannelSink*>::const_iterator sink_it = data_sinks.find(subchid);
-				if(sink_it != data_sinks.end() && sink_it->second)
-					sink_it->second->Feed(subch_data, subch_bytes);
+				FeedDataSinks(subchid, subch_data, subch_bytes);
 			}
 
 			// lock only now, as due to the FIC, the audio service may be set

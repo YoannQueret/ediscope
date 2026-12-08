@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include <QColor>
 #include <QWidget>
 
 #include "ensemble_player.h"
@@ -45,14 +46,23 @@ private:
 	std::vector<std::chrono::steady_clock::time_point> peak_time;
 
 	void SetChannels(size_t channels);
-	// maps a dBFS value to a (non-linear) fraction of the scale's height, 0 = min_dbfs (bottom), 1 = max_dbfs (top);
-	// compresses the low end so there is more resolution close to 0dBFS, where level differences matter most
-	static double LevelToFraction(double dbfs);
 protected:
 	void paintEvent(QPaintEvent *event) override;
 public:
 	static constexpr double min_dbfs = -60.0;
 	static constexpr double max_dbfs = 0.0;
+
+	// colour zones (broadcast VU meter convention): up to -12 dBFS, up to -3 dBFS, above - shared
+	// with the Stations window's meters
+	static constexpr QRgb zone_low = 0x40bf40;
+	static constexpr QRgb zone_mid = 0xe6cc26;
+	static constexpr QRgb zone_high = 0xd93333;
+	static constexpr double zone_mid_dbfs = -12.0;
+	static constexpr double zone_high_dbfs = -3.0;
+
+	// maps a dBFS value to a (non-linear) fraction of the scale's height, 0 = min_dbfs (bottom), 1 = max_dbfs (top);
+	// compresses the low end so there is more resolution close to 0dBFS, where level differences matter most
+	static double LevelToFraction(double dbfs);
 
 	EDIScopeQtLevelMeter(QWidget *parent = nullptr);
 	void SetLevels(const std::vector<double>& dbfs);

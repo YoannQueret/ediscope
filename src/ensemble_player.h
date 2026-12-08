@@ -125,6 +125,18 @@ public:
 };
 
 
+// --- SubchannelMonitor -----------------------------------------------------------------
+// receives every sub-channel of every frame, whatever is selected - e.g. the Stations window's
+// decoding of all the audio services at once. Called on the thread that decodes the frames (the
+// EDI playback thread, or the source thread for ETI): it must return quickly
+class SubchannelMonitor {
+public:
+	virtual ~SubchannelMonitor() {}
+
+	virtual void FeedSubchannel(int subchid, const uint8_t *data, size_t len) = 0;
+};
+
+
 // --- EnsemblePlayer -----------------------------------------------------------------
 class EnsemblePlayer : SubchannelSinkObserver, UntouchedStreamConsumer {
 protected:
@@ -146,6 +158,8 @@ protected:
 	// pointer to feed, matching SubchannelSink's existing non-owning use for dec via SetAudioService
 	std::mutex data_sinks_mutex;
 	std::map<int,SubchannelSink*> data_sinks;
+	SubchannelMonitor *subchannel_monitor;	// fed every sub-channel (under data_sinks_mutex); not owned
+	void FeedDataSinks(int subchid, const uint8_t *data, size_t len);	// data_sinks_mutex must be locked
 
 	AudioOutput *out;
 	int audio_channels;
@@ -226,6 +240,8 @@ public:
 	// RemoveDataSink it before destroying it
 	void AddDataSink(int subchid, SubchannelSink *sink);
 	void RemoveDataSink(int subchid);
+	// nullptr: none; not owned - once this returns, the previous monitor is no longer fed
+	void SetSubchannelMonitor(SubchannelMonitor *monitor);
 
 	std::string GetUntouchedStreamFileExtension() {return dec ? dec->GetUntouchedStreamFileExtension() : "";}
 	void AddUntouchedStreamConsumer(UntouchedStreamConsumer* consumer) {if(dec) dec->AddUntouchedStreamConsumer(consumer);};

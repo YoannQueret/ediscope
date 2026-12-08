@@ -194,6 +194,12 @@ QSlider::handle:horizontal { background: @slider_handle@; border: 1px solid @hov
 QSlider::handle:horizontal:disabled { background: @text_disabled@; }
 
 QLabel#slideImage { background: @input_bg@; border-radius: 6px; }
+QFrame#stationTile { background: @panel_bg@; border: 1px solid @border@; border-radius: 8px; padding: 1px; }
+QFrame#stationTile:hover { border-color: @hover_border@; }
+QFrame#stationTile[selected="true"] { border: 2px solid @accent@; padding: 0px; }
+QFrame#stationTile QLabel { background: transparent; border: none; }
+QFrame#stationTile QLabel#stationSlide { background: @input_bg@; color: @text_muted@; border-radius: 4px; }
+QFrame#stationTile QLabel#stationPlaying { color: @accent@; font-weight: 700; }
 QFrame#spiLogo { background: @input_bg@; border: 1px solid @input_border@; border-radius: 6px; }
 QListWidget#logoList { background: transparent; }
 QListWidget#logoList::item { color: @text_muted@; }

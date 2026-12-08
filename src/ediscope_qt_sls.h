@@ -94,6 +94,9 @@ public:
 	void UpdateFileProgress(double fraction);
 	void ClearSlide();
 	bool IsEmptySlide() const {return !waiting && !has_current;}
+
+	// what the popup shown on hover tells about a slide (resolution, size, format, name, reception)
+	static QString SlideInfo(const MOT_FILE& slide, const QImage& image);
 };
 
 #endif /* EDISCOPE_QT_SLS_H_ */

@@ -47,7 +47,7 @@ static QString GetContentTypeDisplay(int content_sub_type) {
 	}
 }
 
-static QString BuildSlideTooltip(const MOT_FILE& slide, const QImage& image) {
+QString EDIScopeQtSlideshow::SlideInfo(const MOT_FILE& slide, const QImage& image) {
 	// reception: from its first segment to the complete slide, shown right away
 	QString reception;
 	if(slide.reception_end.time_since_epoch().count()) {
@@ -223,7 +223,7 @@ void EDIScopeQtSlideshow::UpdateSlide(const MOT_FILE& slide) {
 
 	current.file = slide;
 	current.image = image;
-	current.tooltip = BuildSlideTooltip(slide, image);
+	current.tooltip = SlideInfo(slide, image);
 	has_current = true;
 	waiting = false;
 
