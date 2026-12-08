@@ -19,6 +19,9 @@
 #include "pad_decoder.h"
 
 
+static const size_t FPAD_BYTES = 2;
+
+
 // --- XPAD_CI -----------------------------------------------------------------
 const size_t XPAD_CI::lens[] = {4, 6, 8, 12, 16, 24, 32, 48};
 
@@ -28,6 +31,9 @@ PADDecoder::PADDecoder(PADDecoderObserver *observer, bool loose) {
 	this->observer = observer;
 	this->loose = loose;
 	mot_app_type = -1;
+	usage_last_class = PAD_USAGE::NONE;
+	usage_last_len = 0;
+	prev_xpad_len = XPAD_LEN_UNKNOWN;
 
 	mot_manager = new MOTManager(this);
 }
@@ -40,6 +46,10 @@ void PADDecoder::Reset() {
 	mot_app_type = -1;
 
 	last_xpad_ci.Reset();
+	usage = PAD_USAGE();
+	usage_last_class = PAD_USAGE::NONE;
+	usage_last_len = 0;
+	prev_xpad_len = XPAD_LEN_UNKNOWN;
 
 	dl_decoder.Reset();
 	dgli_decoder.Reset();
@@ -47,7 +57,70 @@ void PADDecoder::Reset() {
 	mot_manager->Reset();
 }
 
+void PADDecoder::CheckConformance(int prev_len, size_t xpad_len, bool exact_xpad_len, int xpad_ind, bool ci_flag,
+		const xpad_cis_t& xpad_cis, size_t xpad_cis_len) {
+	if(xpad_ind != 0b01 && xpad_ind != 0b10) {
+		prev_xpad_len = 0;	// no X-PAD
+		return;
+	}
+
+	// the X-PAD length the contents indicators announce (not for a list with just the end marker:
+	// an X-PAD without data)
+	int announced_len = -1;
+	if(ci_flag && xpad_cis_len != (size_t) -1 && !xpad_cis.empty()) {
+		announced_len = xpad_cis_len;
+		for(const XPAD_CI& xpad_ci : xpad_cis)
+			announced_len += xpad_ci.len;
+	}
+
+	// this X-PAD's length - MP2: the short X-PAD's, else only as announced, or the same as the
+	// previous one if continued without contents indicators
+	int len;
+	if(exact_xpad_len)
+		len = xpad_len;
+	else if(xpad_ind == 0b01)
+		len = 4;
+	else if(announced_len != -1)
+		len = announced_len;
+	else if(!ci_flag && prev_len > 0)
+		len = prev_len;
+	else
+		len = XPAD_LEN_PRESENT;
+	prev_xpad_len = len;
+
+	/* ETSI EN 300 401, clause 7.4.2.1: "The contents indicator list may be omitted if both of the
+	 * following conditions apply: the length of the X-PAD field is the same as in the previous DAB
+	 * audio frame or DAB+ audio AU; [...]" - a frame/AU without X-PAD included (its X-PAD length
+	 * is zero; ETSI TS 102 563, clause 5.4.3: an AU without data stream element counts as one with
+	 * an F-PAD of zeros, without X-PAD).
+	 */
+	if(!ci_flag && prev_len >= 0 && (len >= 0 ? len != prev_len : prev_len == 0)) {
+		usage.issues.ci_omitted++;
+		usage.issues.ci_omitted_len = len >= 0 ? len : -1;
+		usage.issues.ci_omitted_prev_len = prev_len;
+	}
+
+	/* ETSI TS 102 563, clause 5.4.3: "The length of the X-PAD shall also be deduced from the contents
+	 * information carried within the X-PAD field. If this length does not match the length of the
+	 * X-PAD field derived from the length information within the data_stream_element(), then the
+	 * decoder shall discard the X-PAD field."
+	 */
+	if(exact_xpad_len && announced_len != -1 && (size_t) announced_len != xpad_len) {
+		usage.issues.length_mismatch++;
+		usage.issues.announced_len = announced_len;
+		usage.issues.available_len = xpad_len;
+	}
+}
+
 void PADDecoder::Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t* fpad_data) {
+	// counted once the contents indicators are known (see CountUsage) - a field too short to be
+	// read at all: as F-PAD only
+	usage = PAD_USAGE();
+	if(!exact_xpad_len || xpad_data) {
+		usage.total = FPAD_BYTES + (exact_xpad_len ? xpad_len : 0);
+		usage.other = FPAD_BYTES;
+	}
+
 	// undo reversed byte order + trim long MP2 frames
 	size_t used_xpad_len = std::min(xpad_len, sizeof(xpad));
 	for(size_t i = 0; i < used_xpad_len; i++)
@@ -62,6 +135,10 @@ void PADDecoder::Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_x
 
 	XPAD_CI prev_xpad_ci = last_xpad_ci;
 	last_xpad_ci.Reset();
+
+	// unknown, unless this field can be read (see CheckConformance)
+	int prev_len = prev_xpad_len;
+	prev_xpad_len = XPAD_LEN_UNKNOWN;
 
 	// build CI list
 	if(fpad_type == 0b00) {
@@ -109,6 +186,10 @@ void PADDecoder::Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_x
 			}
 		}
 	}
+
+	CountUsage(xpad_data, xpad_len, exact_xpad_len, fpad_type == 0b00 && (xpad_ind == 0b01 || xpad_ind == 0b10), ci_flag, xpad_cis, xpad_cis_len);
+	if(fpad_type == 0b00)
+		CheckConformance(prev_len, xpad_len, exact_xpad_len, xpad_ind, ci_flag, xpad_cis, xpad_cis_len);
 
 //	fprintf(stderr, "PADDecoder: -----\n");
 	if(xpad_cis.empty()) {
@@ -191,6 +272,61 @@ void PADDecoder::Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_x
 	// set last CI
 	last_xpad_ci.len = xpad_offset;
 	last_xpad_ci.type = xpad_ci_type_continued;
+}
+
+PAD_USAGE::Class PADDecoder::UsageClass(int xpad_app_type) const {
+	// X-PAD application types (ETSI EN 300 401 clause 7.4.3): 1 data group length indicator (in
+	// practice, of the MOT data groups), 2/3 Dynamic Label; MOT: the slideshow's type signalled in
+	// FIG 0/13 (and +1), else the usual 12/13
+	switch(xpad_app_type) {
+	case 0:
+		return PAD_USAGE::NONE;
+	case 1:
+		return PAD_USAGE::MOT;
+	case 2:
+	case 3:
+		return PAD_USAGE::DLS;
+	}
+	int mot = mot_app_type != -1 ? (int) mot_app_type : 12;
+	if(xpad_app_type == mot || xpad_app_type == mot + 1)
+		return PAD_USAGE::MOT;
+	return PAD_USAGE::OTHER;
+}
+
+void PADDecoder::CountUsage(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, bool xpad_present, bool ci_flag,
+		const xpad_cis_t& xpad_cis, size_t xpad_cis_len) {
+	usage = PAD_USAGE();
+
+	// a DAB+ AU without any PAD (no data stream element)
+	if(exact_xpad_len && !xpad_data)
+		return;
+
+	usage.other = FPAD_BYTES;
+	size_t counted_xpad_len = 0;
+	if(xpad_present) {
+		if(ci_flag) {
+			// contents indicators: each data subfield as announced (none: end marker first)
+			if(xpad_cis_len != (size_t) -1) {
+				size_t len = xpad_cis_len;
+				for(const XPAD_CI& xpad_ci : xpad_cis)
+					len += xpad_ci.len;
+				if(len <= xpad_len) {
+					usage.other += xpad_cis_len;
+					for(const XPAD_CI& xpad_ci : xpad_cis)
+						usage.Add(UsageClass(xpad_ci.type), xpad_ci.len);
+					usage_last_class = xpad_cis.empty() ? PAD_USAGE::NONE : UsageClass(xpad_cis.back().type);
+					usage_last_len = len;
+					counted_xpad_len = len;
+				}
+			}
+		} else if(usage_last_class != PAD_USAGE::NONE) {
+			// no contents indicator: the last data subfield (of the previous field) continued
+			size_t len = exact_xpad_len ? xpad_len : std::min(usage_last_len, xpad_len);
+			usage.Add(usage_last_class, len);
+			counted_xpad_len = len;
+		}
+	}
+	usage.total = FPAD_BYTES + (exact_xpad_len ? xpad_len : counted_xpad_len);
 }
 
 void PADDecoder::MOTFileCompleted(const MOT_FILE& file) {

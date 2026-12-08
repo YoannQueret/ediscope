@@ -28,19 +28,6 @@
 #include <QPainterPath>
 
 
-// the zones of the time axis: age (ms before now) from/to, and share of the plot width
-struct ZONE {
-	int64_t from_age;
-	int64_t to_age;
-	double share;
-	int64_t bucket_ms;	// 0: every sample
-};
-static const ZONE ZONES[] = {
-	{0,                   60 * 1000,        0.2, 0},
-	{60 * 1000,           30 * 60 * 1000,   0.4, 60 * 1000},
-	{30 * 60 * 1000,      EDIScopeQtMarginGraph::HISTORY_MS, 0.4, 5 * 60 * 1000},
-};
-
 // samples further apart than this: a gap, the line is interrupted
 static const int64_t GAP_MS = 2000;
 
@@ -104,32 +91,12 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 	const int top = metrics.height() + 12, bottom = metrics.height() + 10, right = 12;
 	QRect plot(live_width + axis_width, top, std::max(50, width() - live_width - axis_width - right), std::max(50, height() - top - bottom));
 
-	// age -> x, piecewise over the zones
-	std::vector<double> zone_x;	// left x of each zone, then the right end
-	double x = plot.left();
-	for(const ZONE& z : ZONES) {
-		zone_x.push_back(x);
-		x += z.share * plot.width();
-	}
-	zone_x.push_back(plot.right());
-	auto x_for_age = [&](int64_t age) {
-		for(size_t i = 0; i < sizeof(ZONES) / sizeof(ZONES[0]); i++) {
-			const ZONE& z = ZONES[i];
-			if(age <= z.to_age)
-				return zone_x[i] + (double) (std::max(age, z.from_age) - z.from_age) / (z.to_age - z.from_age) * (zone_x[i + 1] - zone_x[i]);
-		}
-		return (double) plot.right();
-	};
-	// age -> x within zone i only (clamped to it): a period overlapping a zone boundary is cut there
-	auto x_in_zone = [&](size_t i, int64_t age) {
-		const ZONE& z = ZONES[i];
-		age = std::min(std::max(age, z.from_age), z.to_age);
-		return zone_x[i] + (double) (age - z.from_age) / (z.to_age - z.from_age) * (zone_x[i + 1] - zone_x[i]);
-	};
+	EDIScopeQtHistoryAxis axis(plot, EDIScopeQtHistoryAxis::THREE_HOURS);
+	const std::vector<EDIScopeQtHistoryAxis::ZONE>& zones = axis.Zones();
 
 	// --- data: raw samples of the first zone, clock-aligned buckets of the others ---
 	std::vector<std::pair<int64_t, double>> raw;
-	std::vector<std::vector<BUCKET>> zone_buckets(sizeof(ZONES) / sizeof(ZONES[0]));
+	std::vector<std::vector<BUCKET>> zone_buckets(zones.size());
 	double min_v = 0, max_v = 0;
 	bool any = false;
 	auto extend = [&](double lo, double hi) {
@@ -138,7 +105,7 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 		any = true;
 	};
 	for(size_t i = 0; i < zone_buckets.size(); i++) {
-		const ZONE& z = ZONES[i];
+		const EDIScopeQtHistoryAxis::ZONE& z = zones[i];
 		if(!z.bucket_ms) {
 			for(const std::pair<int64_t, double>& sample : history)
 				if(now_ms - sample.first <= z.to_age) {
@@ -152,9 +119,7 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 		std::map<int64_t, BUCKET> buckets;
 		for(const std::pair<int64_t, double>& sample : history) {
 			int64_t start = sample.first / z.bucket_ms * z.bucket_ms;
-			int64_t newest_age = now_ms - (start + z.bucket_ms), oldest_age = now_ms - start;
-			// complete periods overlapping the zone
-			if(newest_age < 0 || oldest_age <= z.from_age || newest_age >= z.to_age)
+			if(!axis.PeriodShown(i, start, now_ms))
 				continue;
 			BUCKET& b = buckets[start];
 			if(!b.count) {
@@ -199,44 +164,7 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 				QString::number((int) std::lround(v)) + " ms");
 	}
 
-	// time ticks; the zone boundaries stronger, with what each zone shows above it
-	struct TICK {int64_t age; QString label;};
-	std::vector<TICK> ticks = {
-		{0, "now"}, {30 * 1000, "-30 s"}, {60 * 1000, "-1 min"}, {10 * 60 * 1000, "-10 min"}, {20 * 60 * 1000, "-20 min"},
-		{30 * 60 * 1000, "-30 min"}, {60 * 60 * 1000, "-1 h"}, {120 * 60 * 1000, "-2 h"}, {180 * 60 * 1000, "-3 h"},
-	};
-	// the lines; then their labels, the zone boundaries' first, the others where there is room left
-	auto is_boundary = [](int64_t age) {return age == 0 || age == 60 * 1000 || age == 30 * 60 * 1000 || age == EDIScopeQtMarginGraph::HISTORY_MS;};
-	for(const TICK& t : ticks) {
-		double tx = x_for_age(t.age);
-		bool boundary = is_boundary(t.age);
-		painter.setPen(QPen(boundary ? EDIScopeQtTheme::text_muted : EDIScopeQtTheme::border, 1, boundary ? Qt::SolidLine : Qt::DotLine));
-		painter.drawLine(QPointF(tx, plot.top()), QPointF(tx, plot.bottom()));
-	}
-	std::vector<QRectF> drawn;
-	painter.setPen(EDIScopeQtTheme::text_muted);
-	for(bool boundaries : {true, false})
-		for(const TICK& t : ticks) {
-			if(is_boundary(t.age) != boundaries)
-				continue;
-			double tx = x_for_age(t.age);
-			double label_width = metrics.horizontalAdvance(t.label);
-			QRectF label_rect(tx - label_width / 2, plot.bottom() + 4, label_width, metrics.height());
-			if(label_rect.right() > width() - 2)
-				label_rect.moveRight(width() - 2);
-			bool overlaps = false;
-			for(const QRectF& r : drawn)
-				overlaps |= label_rect.adjusted(-6, 0, 6, 0).intersects(r);
-			if(overlaps)
-				continue;
-			painter.drawText(label_rect, Qt::AlignCenter, t.label);
-			drawn.push_back(label_rect);
-		}
-	const char *zone_titles[] = {"every value", "1 min averages", "5 min averages"};
-	for(size_t i = 0; i < zone_buckets.size(); i++) {
-		QRectF title_rect(zone_x[i], 2, zone_x[i + 1] - zone_x[i], metrics.height() + 4);
-		painter.drawText(title_rect, Qt::AlignCenter, metrics.elidedText(zone_titles[i], Qt::ElideRight, (int) title_rect.width() - 4));
-	}
+	axis.Draw(painter, metrics, width());
 
 	// 0 ms, when within the scale
 	if(min_v < 0 && max_v > 0) {
@@ -250,13 +178,13 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 
 	// --- averaged zones: min-max band per period, the averages joined ---
 	for(size_t i = 1; i < zone_buckets.size(); i++) {
-		const ZONE& z = ZONES[i];
+		const EDIScopeQtHistoryAxis::ZONE& z = zones[i];
 		QPainterPath line;
 		int64_t prev_start = 0;
 		bool first = true;
 		for(const BUCKET& b : zone_buckets[i]) {
-			double x_old = x_in_zone(i, now_ms - b.start);	// older side: right
-			double x_new = x_in_zone(i, now_ms - (b.start + z.bucket_ms));
+			double x_old = axis.XInZone(i, now_ms - b.start);	// older side: right
+			double x_new = axis.XInZone(i, now_ms - (b.start + z.bucket_ms));
 			QRectF band_rect(QPointF(std::min(x_new, x_old), y_for(b.max)), QPointF(std::max(x_new, x_old), y_for(b.min)));
 			painter.fillRect(band_rect.adjusted(0.5, 0, -0.5, 0), band);
 
@@ -276,7 +204,7 @@ void EDIScopeQtMarginGraph::paintEvent(QPaintEvent* /*event*/) {
 	QPainterPath path;
 	int64_t prev_t = 0;
 	for(size_t i = 0; i < raw.size(); i++) {
-		QPointF p(x_for_age(now_ms - raw[i].first), y_for(raw[i].second));
+		QPointF p(axis.XForAge(now_ms - raw[i].first), y_for(raw[i].second));
 		if(i == 0 || raw[i].first - prev_t > GAP_MS)
 			path.moveTo(p);
 		else

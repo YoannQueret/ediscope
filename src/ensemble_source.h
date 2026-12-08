@@ -130,8 +130,12 @@ protected:
 	bool WaitBeforeReconnect();
 
 	// one full "connect, read until EOF/error/do_exit" pass - extracted out of Main() so a
-	// reconnectable source can repeat it, each time starting from fresh frame-sync state
+	// reconnectable source can repeat it, each time starting from fresh frame-sync state. A
+	// reconnectable source's pass also ends when no frame has come for NO_DATA_TIMEOUT_S (since the
+	// connection, or the last frame): the connection is open but silent - the server not sending on
+	// it, or a connection left half-open by a network outage, which no EOF/error would ever end
 	int ReadLoop();
+	bool no_data_timeout = false;	// the last pass ended so
 
 	virtual bool CheckFrameCompleted(const SYNC_MAGIC& matched_sync_magic) = 0;
 	// set by CheckFrameCompleted when the header just read can't be right (e.g. an absurd length
@@ -147,6 +151,7 @@ public:
 
 	static const std::string FORMAT_ETI;
 	static const std::string FORMAT_EDI;
+	static const int NO_DATA_TIMEOUT_S = 5;
 	// delay between two (re)connect attempts of a reconnectable source
 	static const int RECONNECT_DELAY_S = 5;
 };

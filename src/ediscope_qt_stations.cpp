@@ -18,6 +18,7 @@
 
 #include "ediscope_qt_stations.h"
 #include "ediscope_qt_meters.h"
+#include "ediscope_qt_pad.h"
 #include "ediscope_qt_sls.h"
 #include "ediscope_qt_theme.h"
 #include "fic_decoder.h"
@@ -151,6 +152,7 @@ static const int SLIDE_WIDTH = 120;	// a 320x240 slide, scaled down
 static const int SLIDE_HEIGHT = 90;
 static const int DL_LINES = 2;
 static const QString PLAYING_TEXT = "▶ Playing";
+static const QString PAD_TOOLTIP = "The PAD capacity (Dynamic Label, slideshow...), F-PAD included, over the last second - taken from the audio bit rate";
 
 EDIScopeQtStationTile::EDIScopeQtStationTile(int sid, const AUDIO_SERVICE& audio_service, QWidget *parent) :
 		QFrame(parent), has_slideshow(false), shown_dl_serial(0), shown_slide_serial(0), polls_without_audio(0), sid(sid), audio_service(audio_service) {
@@ -169,22 +171,55 @@ EDIScopeQtStationTile::EDIScopeQtStationTile(int sid, const AUDIO_SERVICE& audio
 	QGridLayout *info = new QGridLayout();
 	info->setHorizontalSpacing(8);
 	info->setVerticalSpacing(2);
-	auto add_row = [&](int row, const QString& key) {
+	// key_extra: right of the key (e.g. an icon); value_lead: left of the value (e.g. a warning)
+	auto add_row = [&](int row, const QString& key, QWidget *key_extra = nullptr, QWidget *value_lead = nullptr) {
 		QLabel *key_label = new QLabel(key, this);
 		EDIScopeQtTheme::SetRole(key_label, "caption");
 		QLabel *value_label = new QLabel(this);
 		value_label->setTextFormat(Qt::PlainText);
 		value_label->setMinimumWidth(140);
-		info->addWidget(key_label, row, 0);
-		info->addWidget(value_label, row, 1);
+		if(key_extra) {
+			QWidget *key_box = new QWidget(this);
+			QHBoxLayout *key_layout = new QHBoxLayout(key_box);
+			key_layout->setContentsMargins(0, 0, 0, 0);
+			key_layout->setSpacing(6);
+			key_layout->addWidget(key_label);
+			key_layout->addWidget(key_extra);
+			key_layout->addStretch(1);
+			info->addWidget(key_box, row, 0);
+		} else {
+			info->addWidget(key_label, row, 0);
+		}
+		if(value_lead) {
+			QWidget *value_box = new QWidget(this);
+			QHBoxLayout *value_layout = new QHBoxLayout(value_box);
+			value_layout->setContentsMargins(0, 0, 0, 0);
+			value_layout->setSpacing(4);
+			value_layout->addWidget(value_lead);
+			value_layout->addWidget(value_label, 1);
+			info->addWidget(value_box, row, 1);
+		} else {
+			info->addWidget(value_label, row, 1);
+		}
 		return value_label;
 	};
 	label_value = add_row(0, "Service label");
 	label_value->setStyleSheet("font-weight: 700;");
 	mode_value = add_row(1, "Audio mode");
 	bitrate_value = add_row(2, "Bit-rate");
-	samplerate_value = add_row(3, "Sample-rate");
-	info->setRowStretch(4, 1);
+	// its graph: the icon alone (a click on the rest of the tile plays the station)
+	EDIScopeQtIconButton *pad_graph = new EDIScopeQtIconButton(EDIScopeQtIconButton::Icon::GRAPH, "Click for the PAD of this station over the last 5 minutes", this);
+	pad_graph->setCursor(Qt::PointingHandCursor);
+	connect(pad_graph, &QAbstractButton::clicked, this, &EDIScopeQtStationTile::PADGraphClicked);
+	// its conformance faults over the last 10 s, if any: a warning in front of the value
+	pad_warning = new QLabel(this);
+	pad_warning->setCursor(Qt::PointingHandCursor);
+	pad_warning->installEventFilter(this);	// a click: the PAD graph, where the faults are described
+	pad_warning->hide();
+	pad_value = add_row(3, "PAD", pad_graph, pad_warning);
+	pad_value->setToolTip(PAD_TOOLTIP);
+	samplerate_value = add_row(4, "Sample-rate");
+	info->setRowStretch(5, 1);
 	top->addLayout(info);
 
 	slide_label = new QLabel(this);
@@ -250,6 +285,9 @@ void EDIScopeQtStationTile::ResetState() {
 	polls_without_audio = 0;
 
 	mode_value->setText("-");
+	pad_value->setText("-");
+	pad_warning->hide();
+	pad_value->setToolTip(PAD_TOOLTIP);
 	samplerate_value->setText("-");
 	meter->Reset();
 	dl_text.clear();
@@ -266,6 +304,20 @@ void EDIScopeQtStationTile::Refresh() {
 	if(state.format_known) {
 		mode_value->setText(QString::fromStdString(state.format.codec + ", " + state.format.mode));
 		samplerate_value->setText(state.format.samplerate_khz ? QString::number(state.format.samplerate_khz) + " kHz" : "-");
+	}
+	pad_value->setText(state.pad_known ? QString::number(state.pad.total, 'f', 1) + " kBit/s" : "-");
+	QString issues = EDIScopeQtPADIssues::Summary(state.pad_issues);
+	if(issues.isEmpty()) {
+		pad_warning->hide();
+		pad_value->setToolTip(PAD_TOOLTIP);
+	} else {
+		issues += "\nClick for details (the PAD graph)";
+		int size = pad_value->fontMetrics().height();
+		pad_warning->setPixmap(EDIScopeQtToolIcon::Warning(size));
+		pad_warning->setFixedSize(size, size);
+		pad_warning->setToolTip(issues);
+		pad_value->setToolTip(issues);
+		pad_warning->show();
 	}
 
 	// no audio decoded for a while (e.g. the sub-channel is gone): the meter falls back
@@ -330,6 +382,13 @@ void EDIScopeQtStationTile::ShowSlidePopup() {
 }
 
 bool EDIScopeQtStationTile::eventFilter(QObject *watched, QEvent *event) {
+	// the PAD warning: its graph, not playing the station (as a click on the rest of the tile)
+	if(watched == pad_warning && event->type() == QEvent::MouseButtonPress) {
+		if(static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton)
+			emit PADGraphClicked();
+		return true;
+	}
+
 	// hovering the slide shows the same popup as the main window's slideshow
 	if(watched == slide_label) {
 		switch(event->type()) {
@@ -450,6 +509,7 @@ void EDIScopeQtStationsWindow::SetStations(const std::vector<STATION_INFO>& stat
 			tile = new EDIScopeQtStationTile(station.sid, station.audio_service, grid_widget);
 			int sid = station.sid;
 			connect(tile, &EDIScopeQtStationTile::Clicked, this, [this, sid]() {emit StationClicked(sid);});
+			connect(tile, &EDIScopeQtStationTile::PADGraphClicked, this, [this, sid]() {emit PADGraphRequested(sid);});
 		}
 		tile->SetInfo(station.label, station.bitrate_kbps, station.sls_app_type != LISTED_SERVICE::sls_app_type_none);
 		tile->SetSelected(station.sid == selected_sid);

@@ -198,6 +198,70 @@ struct XPAD_CI {
 typedef std::list<XPAD_CI> xpad_cis_t;
 
 
+// --- PAD_ISSUES -----------------------------------------------------------------
+// the conformance faults of PAD fields: counted per field - summed, the details are the latest's
+struct PAD_ISSUES {
+	// X-PAD without contents indicator list, though not as long as the previous field's X-PAD
+	// (ETSI EN 300 401, clause 7.4.2.1) - e.g. continuing a data group after an AU without PAD
+	size_t ci_omitted = 0;
+	int ci_omitted_len = -1;		// the X-PAD length, -1: unknown (MP2)
+	int ci_omitted_prev_len = -1;	// the previous field's
+
+	// DAB+: X-PAD length from the contents indicators other than the data stream element's (ETSI
+	// TS 102 563, clause 5.4.3) - the X-PAD is discarded
+	size_t length_mismatch = 0;
+	size_t announced_len = 0;
+	size_t available_len = 0;
+
+	bool Any() const {return ci_omitted || length_mismatch;}
+	void Add(const PAD_ISSUES& i) {
+		if(i.ci_omitted) {
+			ci_omitted += i.ci_omitted;
+			ci_omitted_len = i.ci_omitted_len;
+			ci_omitted_prev_len = i.ci_omitted_prev_len;
+		}
+		if(i.length_mismatch) {
+			length_mismatch += i.length_mismatch;
+			announced_len = i.announced_len;
+			available_len = i.available_len;
+		}
+	}
+};
+
+
+// --- PAD_USAGE -----------------------------------------------------------------
+// the bytes of a PAD field (of one MP2 frame / DAB+ AU), by what they carry
+struct PAD_USAGE {
+	enum Class {NONE, DLS, MOT, OTHER};
+
+	// the whole PAD field, F-PAD included: taken from the audio. DAB+: as long as the AU has it;
+	// MP2: as long as announced (the capacity an encoder reserves can't be told apart from audio)
+	size_t total = 0;
+	size_t dls = 0;		// Dynamic Label (DL Plus included) data subfields
+	size_t mot = 0;		// MOT (slideshow) data subfields, data group length indicators included
+	size_t other = 0;	// F-PAD, contents indicators, other applications' data subfields
+	// what remains up to total is padding
+
+	PAD_ISSUES issues;
+
+	void Add(Class c, size_t len) {
+		switch(c) {
+		case DLS:	dls += len;		break;
+		case MOT:	mot += len;		break;
+		case OTHER:	other += len;	break;
+		case NONE:					break;
+		}
+	}
+	void Add(const PAD_USAGE& u) {
+		total += u.total;
+		dls += u.dls;
+		mot += u.mot;
+		other += u.other;
+		issues.Add(u.issues);
+	}
+};
+
+
 // --- PADDecoderObserver -----------------------------------------------------------------
 class PADDecoderObserver {
 public:
@@ -221,6 +285,23 @@ private:
 	uint8_t xpad[196];	// longest possible X-PAD
 	XPAD_CI last_xpad_ci;
 
+	// the usage of the last PAD field processed - and what the last data subfield carries, as a
+	// subfield continued in the next field (without contents indicator) is counted as the same
+	PAD_USAGE usage;
+	PAD_USAGE::Class usage_last_class;
+	size_t usage_last_len;
+	PAD_USAGE::Class UsageClass(int xpad_app_type) const;
+	void CountUsage(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, bool xpad_present, bool ci_flag,
+			const xpad_cis_t& xpad_cis, size_t xpad_cis_len);
+
+	// the X-PAD length of the previous field: XPAD_LEN_UNKNOWN (none yet, or fields lost since),
+	// XPAD_LEN_PRESENT (MP2: an X-PAD, its length not announced)
+	static const int XPAD_LEN_UNKNOWN = -1;
+	static const int XPAD_LEN_PRESENT = -2;
+	int prev_xpad_len;
+	void CheckConformance(int prev_len, size_t xpad_len, bool exact_xpad_len, int xpad_ind, bool ci_flag,
+			const xpad_cis_t& xpad_cis, size_t xpad_cis_len);
+
 	DynamicLabelDecoder dl_decoder;
 	DGLIDecoder dgli_decoder;
 	MOTDecoder mot_decoder;
@@ -235,6 +316,11 @@ public:
 	void SetMOTAppType(int mot_app_type) {this-> mot_app_type = mot_app_type;}
 	void Process(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t* fpad_data);
 	void Reset();
+	// fields lost (e.g. an AU with a CRC error): the next X-PAD can't be checked against the one before
+	void ForgetPrevious() {prev_xpad_len = XPAD_LEN_UNKNOWN;}
+	// the usage of the PAD field last processed (counted whether or not its content is decoded), and
+	// its conformance faults - whether or not the decoding is loose
+	const PAD_USAGE& LastUsage() const {return usage;}
 };
 
 #endif /* PAD_DECODER_H_ */

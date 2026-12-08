@@ -25,8 +25,8 @@
 
 
 static const char* column_titles[EDIScopeQtServicesModel::COL_COUNT] = {
-	"SubChId", "SID", "ECC", "Label", "Short label", "CUs", "Protection", "Bit rate",
-	"Format", "Samplerate", "Audio", "Language", "PTY", "SPI/SI", "SPI/PI", "rDNS", "Slot"
+	"SubChId", "SID", "ECC", "Label", "Short label", "CUs", "Protection", "Bit rate", "PAD",
+	"Format", "Samplerate", "Audio", "Language", "PTY", "Slot"
 };
 
 
@@ -55,29 +55,22 @@ QVariant EDIScopeQtServicesModel::data(const QModelIndex& index, int role) const
 		if(!tooltip_provider)
 			return QVariant();
 		{
-			std::string text = tooltip_provider(service);
+			std::string text = tooltip_provider(service, column);
 			return text.empty() ? QVariant() : QVariant(QString::fromStdString(text));
 		}
+	case Qt::DecorationRole:
+		return decoration_provider ? decoration_provider(service, column) : QVariant();
 	case Qt::TextAlignmentRole:
-		if(IsCheckmarkColumn(column))
-			return QVariant(Qt::AlignCenter);
 		return QVariant(Qt::AlignLeft | Qt::AlignVCenter);
 	case Qt::ForegroundRole:
 		// not a playable service - de-emphasized (italic too, see FontRole)
 		if(!service.is_audio)
 			return EDIScopeQtTheme::text_muted;
-		if(IsCheckmarkColumn(column))
-			return EDIScopeQtTheme::ok;
 		return QVariant();
 	case Qt::FontRole:
 		if(!service.is_audio) {
 			QFont font;
 			font.setItalic(true);
-			return font;
-		}
-		if(IsCheckmarkColumn(column)) {
-			QFont font;
-			font.setBold(true);
 			return font;
 		}
 		return QVariant();
@@ -93,18 +86,11 @@ QVariant EDIScopeQtServicesModel::headerData(int section, Qt::Orientation orient
 	case Qt::DisplayRole:
 		return QString(column_titles[section]);
 	case Qt::ToolTipRole:
-		switch(section) {
-		case COL_SPI_SI:
-			return QString("SPI Service Informations");
-		case COL_SPI_PI:
-			return QString("SPI Programme Informations");
-		case COL_RDNS:
-			return QString("RadioDNS");
-		}
+		if(section == COL_PAD)
+			return QString("Programme Associated Data (Dynamic Label, slideshow...): its capacity, F-PAD included, averaged over 10 s - "
+					"taken from the audio bit rate. In detail: the graph next to Dynamic Label");
 		return QVariant();
 	case Qt::TextAlignmentRole:
-		if(IsCheckmarkColumn(section))
-			return QVariant(Qt::AlignCenter);
 		return QVariant(Qt::AlignLeft | Qt::AlignVCenter);
 	}
 	return QVariant();
@@ -170,6 +156,11 @@ void EDIScopeQtServicesModel::Clear() {
 void EDIScopeQtServicesModel::RefreshAll() {
 	if(!services.empty())
 		emit dataChanged(index(0, 0), index((int) services.size() - 1, COL_COUNT - 1));
+}
+
+void EDIScopeQtServicesModel::RefreshColumn(int column) {
+	if(!services.empty())
+		emit dataChanged(index(0, column), index((int) services.size() - 1, column));
 }
 
 void EDIScopeQtServicesModel::RebuildDataSubchannelRows(const std::map<int, FIC_SUBCHANNEL>& known_subchannels, const std::map<int, uint32_t>& known_data_service_sids) {

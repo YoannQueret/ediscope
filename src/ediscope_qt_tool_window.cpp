@@ -19,6 +19,7 @@
 #include "ediscope_qt_tool_window.h"
 
 #include <QCloseEvent>
+#include <QDialogButtonBox>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -28,7 +29,30 @@
 
 // --- EDIScopeQtToolWindow -----------------------------------------------------------------
 EDIScopeQtToolWindow::EDIScopeQtToolWindow(QWidget *main_window) :
-		QWidget(nullptr, Qt::Window), positioned(false), pages(nullptr), main_window(main_window) {}
+		QWidget(nullptr, Qt::Window), positioned(false), pages(nullptr), back_button(nullptr), main_window(main_window) {}
+
+void EDIScopeQtToolWindow::AddBackButton(QBoxLayout *layout) {
+	back_button = new QPushButton(this);
+	back_button->setAutoDefault(false);
+	back_button->setCursor(Qt::PointingHandCursor);
+	connect(back_button, &QPushButton::clicked, this, &EDIScopeQtToolWindow::BackRequested);
+	layout->insertWidget(0, back_button, 0, Qt::AlignLeft);
+	UpdateBackButton();
+}
+
+void EDIScopeQtToolWindow::SetBackPage(QWidget *page, const QString& name) {
+	back_page = page;
+	if(back_button) {
+		back_button->setText(QString::fromUtf8("\u2190 ") + name);
+		back_button->setToolTip("Back to " + name);
+	}
+	UpdateBackButton();
+}
+
+void EDIScopeQtToolWindow::UpdateBackButton() {
+	if(back_button)
+		back_button->setVisible(pages && back_page);
+}
 
 void EDIScopeQtToolWindow::closeEvent(QCloseEvent *event) {
 	// the application is quitting (the main window is gone): let it close for real
@@ -83,6 +107,14 @@ void EDIScopeQtToolWindow::SetEmbedded(QStackedWidget *new_pages) {
 		resize(window_size);
 		positioned = false;
 	}
+
+	// a window's own Close button (EDI margin, PAD): none for a page - closed from the bar, as the
+	// others, or back to the page it was opened from
+	for(QDialogButtonBox *buttons : findChildren<QDialogButtonBox*>(QString(), Qt::FindDirectChildrenOnly))
+		buttons->setVisible(!pages);
+	if(!pages)
+		back_page = nullptr;
+	UpdateBackButton();
 }
 
 
@@ -172,6 +204,35 @@ static void DrawToolIcon(QPainter& painter, EDIScopeQtToolIcon::Kind kind, const
 		painter.drawPolyline(line, 4);
 		break; }
 	}
+}
+
+QPixmap EDIScopeQtToolIcon::Warning(int size) {
+	const qreal ratio = 2;	// sharp on a high-density screen too
+	QPixmap pm(QSize(size, size) * ratio);
+	pm.setDevicePixelRatio(ratio);
+	pm.fill(Qt::transparent);
+	QPainter painter(&pm);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.scale(size / 24.0, size / 24.0);
+
+	// drawn in a 24 x 24 box: the triangle (rounded corners), the mark cut out of it
+	QPainterPath triangle;
+	triangle.moveTo(12, 2.5);
+	triangle.lineTo(22.5, 21);
+	triangle.lineTo(1.5, 21);
+	triangle.closeSubpath();
+	QPen pen(EDIScopeQtTheme::warning, 2);
+	pen.setJoinStyle(Qt::RoundJoin);
+	painter.setPen(pen);
+	painter.setBrush(EDIScopeQtTheme::warning);
+	painter.drawPath(triangle);
+
+	painter.setCompositionMode(QPainter::CompositionMode_Clear);
+	painter.setPen(Qt::NoPen);
+	painter.setBrush(Qt::black);
+	painter.drawRoundedRect(QRectF(10.8, 8, 2.4, 7.5), 1.2, 1.2);
+	painter.drawEllipse(QPointF(12, 18), 1.4, 1.4);
+	return pm;
 }
 
 QIcon EDIScopeQtToolIcon::Make(Kind kind, int size, const QColor& color_off, const QColor& color_on) {

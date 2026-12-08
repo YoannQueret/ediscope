@@ -34,6 +34,19 @@
 #include "pad_decoder.h"
 
 
+// --- PAD_RATES -----------------------------------------------------------------
+// the PAD bit rates of a station (kbit/s), by content - see PAD_USAGE
+struct PAD_RATES {
+	float total = 0;	// capacity, F-PAD included - the rest up to it beyond dls + mot + other: padding
+	float dls = 0;
+	float mot = 0;
+	float other = 0;
+	PAD_ISSUES issues;	// the conformance faults over the same period
+};
+// one value per ~1 s: (steady clock ms, the rates over the ~1 s before), oldest first
+typedef std::deque<std::pair<int64_t, PAD_RATES>> pad_history_t;
+
+
 // --- STATION_STATE -----------------------------------------------------------------
 // what the Stations window shows of one station, as decoded so far
 struct STATION_STATE {
@@ -50,6 +63,11 @@ struct STATION_STATE {
 	DL_STATE dl;
 	unsigned long slide_serial = 0;
 	MOT_FILE slide;
+
+	// the PAD over the last ~1 s - and its conformance faults over the last ~10 s
+	bool pad_known = false;
+	PAD_RATES pad;
+	PAD_ISSUES pad_issues;
 };
 
 
@@ -83,11 +101,27 @@ private:
 		std::vector<double> peaks_dbfs;	// since the previous TakeState
 		STATION_STATE state;
 
+		// the PAD of each frame (24 ms of the sub-channel) - recorded from the first PAD field on (a
+		// decoder synced), the latest last; and its rates every PAD_SHORT_FRAMES frames
+		bool pad_synced;
+		PAD_USAGE frame_pad;
+		std::deque<PAD_USAGE> pad_frames;
+		size_t frames_since_pad_sample;
+		pad_history_t pad_history;
+		void RecordPADFrame();
+		// the frames with conformance faults: (steady clock ms, its faults), the latest last - kept
+		// apart from the frames above, as those are dropped on a superframe resync
+		std::deque<std::pair<int64_t, PAD_ISSUES>> pad_issue_frames;
+		// frames fed since the last PAD field: more than a superframe - PAD fields lost (superframe
+		// sync lost)
+		size_t frames_since_pad_field;
+
 		// SubchannelSinkObserver
 		void FormatChange(const AUDIO_SERVICE_FORMAT& format) override;
 		void StartAudio(int samplerate, int channels) override;
 		void PutAudio(const uint8_t *data, size_t len) override;
 		void ProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t *fpad_data) override;
+		void AudioError(const std::string& hint) override;
 
 		// PADDecoderObserver
 		void PADChangeDynamicLabel(const DL_STATE& dl) override;
@@ -101,9 +135,14 @@ private:
 		void SetDecodeAudio(bool decode_audio);
 		// starts decoding from scratch (a new source): no format, label or slide any more
 		void Reset();
-		void Feed(const uint8_t *data, size_t len) {if(dec) dec->Feed(data, len);}
+		void Feed(const uint8_t *data, size_t len);
 		void TakeState(STATION_STATE& state);
 		bool GetSlide(MOT_FILE& slide) const;
+		// over the last frames (as many as recorded, up to that): false if none yet
+		bool GetPADRates(size_t frames, PAD_RATES& rates) const;
+		// the conformance faults over the last PAD_ISSUES_MS
+		PAD_ISSUES GetRecentPADIssues() const;
+		const pad_history_t& GetPADHistory() const {return pad_history;}
 	};
 
 	bool loose;
@@ -143,6 +182,17 @@ public:
 	bool GetState(int subchid, STATION_STATE& state);
 	// the last slide of a station - false if none yet
 	bool GetSlide(int subchid, MOT_FILE& slide);
+
+	// the PAD rates are taken over a whole number of DAB+ superframes (5 frames, 120 ms), as a
+	// superframe's AUs - and so their PAD - all come at once
+	static const size_t PAD_SHORT_FRAMES = 40;		// 0.96 s: the "real time" value, and the history's
+	static const size_t PAD_LONG_FRAMES = 420;		// 10.08 s
+	static const int64_t PAD_ISSUES_MS = 10080;	// as PAD_LONG_FRAMES
+	static const int64_t PAD_HISTORY_MS = 5 * 60 * 1000;	// as shown (see EDIScopeQtPADGraph)
+	// a station's PAD over the last PAD_LONG_FRAMES - false: not a station, or nothing yet
+	bool GetPADRates(int subchid, PAD_RATES& rates);
+	// a station's PAD history, and its PAD over the last PAD_SHORT_FRAMES - false: not a station
+	bool GetPADHistory(int subchid, pad_history_t& history, bool& now_known, PAD_RATES& now);
 
 	// SubchannelMonitor (player thread)
 	void FeedSubchannel(int subchid, const uint8_t *data, size_t len) override;

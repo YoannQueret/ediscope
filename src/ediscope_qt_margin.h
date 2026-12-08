@@ -24,21 +24,19 @@
 
 #include <QWidget>
 
+#include "ediscope_qt_history_axis.h"
+
 
 // --- EDIScopeQtMarginGraph -----------------------------------------------------------------
 // the EDI margin delay over time (see EDI_TIMING::margin_delay_ms), from now (left) to 3 hours ago
-// (right), on a time axis detailed on the left and condensed on the right:
-// - the live value, as text, left of the graph;
-// - the last minute: every sample;
-// - 1 to 30 minutes ago: one average per minute;
-// - 30 minutes to 3 hours ago: one average per 5 minutes;
-// each average with the band between the minimum and maximum of its period (so a short peak still
-// shows). The periods are aligned on the clock, so a complete one no longer changes
+// (right), on the history time axis (see EDIScopeQtHistoryAxis), the live value as text left of the
+// graph; each average with the band between the minimum and maximum of its period (so a short peak
+// still shows)
 class EDIScopeQtMarginGraph : public QWidget {
 	Q_OBJECT
 public:
 	typedef std::deque<std::pair<int64_t, double>> history_t;	// (steady clock ms, margin ms), oldest first
-	static const int64_t HISTORY_MS = 3 * 3600 * 1000;		// kept, and shown
+	static const int64_t HISTORY_MS = 3 * 3600 * 1000;		// kept, and shown (EDIScopeQtHistoryAxis::THREE_HOURS)
 private:
 	history_t history;
 	int64_t now_ms;

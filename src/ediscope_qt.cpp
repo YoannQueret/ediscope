@@ -60,6 +60,7 @@
 #include <QStyleHints>
 #include <QToolBar>
 #include <QActionGroup>
+#include <QStyle>
 #include <QToolTip>
 #include <QPlainTextEdit>
 #include <QScrollBar>
@@ -325,6 +326,7 @@ EDIScopeQt::~EDIScopeQt() {
 	delete mnsc_window;
 	delete stations_window;
 	delete margin_window;
+	delete pad_window;
 
 	// signal every worker thread to stop up front, before blocking on any single one of them
 	if(ensemble_source)
@@ -596,7 +598,20 @@ void EDIScopeQt::InitWidgets() {
 
 	services_model = new EDIScopeQtServicesModel(this);
 	services_model->SetTextProvider([this](const LISTED_SERVICE& s, int column) {return ServiceDetailCellText(s, column);});
-	services_model->SetToolTipProvider([this](const LISTED_SERVICE& s) {return ServiceToolTip(s);});
+	services_model->SetToolTipProvider([this](const LISTED_SERVICE& s, int column) {
+		// the PAD's conformance faults, if any - else the service's
+		if(column == EDIScopeQtServicesModel::COL_PAD) {
+			QString issues = EDIScopeQtPADIssues::Summary(ServicePADIssues(s));
+			if(!issues.isEmpty())
+				return (issues + "\nClick the warning for details (the PAD graph)").toStdString();
+		}
+		return ServiceToolTip(s);
+	});
+	services_model->SetDecorationProvider([this](const LISTED_SERVICE& s, int column) {
+		if(column != EDIScopeQtServicesModel::COL_PAD || !ServicePADIssues(s).Any())
+			return QVariant();
+		return QVariant(QIcon(EDIScopeQtToolIcon::Warning(PADWarningSize())));
+	});
 	services_model->SetCompareProvider([this](const LISTED_SERVICE& a, const LISTED_SERVICE& b, int column) {return ServicesTableColumnCompare(a, b, column);});
 
 	services_proxy = new EDIScopeQtServicesSortProxy(this);
@@ -609,6 +624,7 @@ void EDIScopeQt::InitWidgets() {
 	services_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	services_view->setSelectionMode(QAbstractItemView::SingleSelection);
 	services_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+	services_view->viewport()->setMouseTracking(true);	// a pointing hand over a PAD warning (see eventFilter)
 	services_view->setAlternatingRowColors(true);
 	services_view->setShowGrid(false);
 	services_view->setWordWrap(false);
@@ -623,14 +639,20 @@ void EDIScopeQt::InitWidgets() {
 	header->setSectionsClickable(true);
 	header->setStretchLastSection(false);
 	header->setSortIndicatorShown(false);
-	static const int column_widths[] = {70, 60, 50, 160, 100, 110, 90, 90, 90, 90, 70, 90, 170, 64, 64, 56};
+	static const int column_widths[] = {70, 60, 50, 160, 100, 110, 90, 90, 90, 90, 90, 70, 90, 170};
 	for(int i = 0; i < EDIScopeQtServicesModel::COL_SLOT; i++) {
-		header->setSectionResizeMode(i, EDIScopeQtServicesModel::IsCheckmarkColumn(i) ? QHeaderView::Fixed : QHeaderView::Interactive);
+		header->setSectionResizeMode(i, QHeaderView::Interactive);
 		header->resizeSection(i, column_widths[i]);
 	}
-	// CUs ("first-last (count)"): as wide as the longest such text can be, in the table's own font
-	header->resizeSection(EDIScopeQtServicesModel::COL_CUS,
-			std::max(column_widths[EDIScopeQtServicesModel::COL_CUS], QFontMetrics(services_view->font()).horizontalAdvance("863-863 (864)") + 24));
+	// columns as wide as the longest text they can show, in the table's own font
+	auto fit_column = [&](int column, const QString& longest) {
+		header->resizeSection(column, std::max(column_widths[column], QFontMetrics(services_view->font()).horizontalAdvance(longest) + 24));
+	};
+	fit_column(EDIScopeQtServicesModel::COL_CUS, "863-863 (864)");
+	fit_column(EDIScopeQtServicesModel::COL_BITRATE, "384 kBit/s");
+	// with room for a warning in front (conformance faults)
+	header->resizeSection(EDIScopeQtServicesModel::COL_PAD, std::max(column_widths[EDIScopeQtServicesModel::COL_PAD],
+			QFontMetrics(services_view->font()).horizontalAdvance("88.8 kBit/s") + 24 + services_view->style()->pixelMetric(QStyle::PM_SmallIconSize) + 6));
 	connect(header, &QHeaderView::sectionClicked, this, &EDIScopeQt::OnServicesHeaderClicked);
 
 	// room for 10 services at least; a taller window shows more, beyond that they scroll
@@ -685,8 +707,16 @@ void EDIScopeQt::InitWidgets() {
 	dl_font.setPointSizeF(dl_font.pointSizeF() * 1.15);
 	label_dl->setFont(dl_font);
 	panel_dl->BodyLayout()->addWidget(label_dl);
-	panel_dl->setEnabled(false);
+	label_dl->setEnabled(false);	// the label alone: its title block stays clickable
 	lower_layout->addWidget(panel_dl, 0, 0, 1, 3);
+	// the title and its graph icon: one block - one tooltip, a click anywhere on it (caught by the
+	// application-wide event filter) shows the PAD of the service over the last 5 minutes
+	EDIScopeQtIconButton *btn_pad_graph = new EDIScopeQtIconButton(EDIScopeQtIconButton::Icon::GRAPH, QString());
+	connect(btn_pad_graph, &QAbstractButton::clicked, this, &EDIScopeQt::ShowPADGraph);
+	panel_dl->AddTitleWidget(btn_pad_graph);
+	EDIScopeQtIconButton::MakeHoverBlock(panel_dl->TitleBox());
+	panel_dl->TitleBox()->setCursor(Qt::PointingHandCursor);
+	panel_dl->TitleBox()->setToolTip("Click for the PAD of this service over the last 5 minutes: Dynamic Label, slideshow...");
 
 	panel_dl_plus = new EDIScopeQtPanel("Dynamic Label Plus", central);
 	dl_plus = new EDIScopeQtDLPlusTable(panel_dl_plus);
@@ -769,6 +799,15 @@ void EDIScopeQt::InitWidgets() {
 			SelectSourceRow(row);
 	});
 
+	connect(stations_window, &EDIScopeQtStationsWindow::PADGraphRequested, this, [this](int sid) {
+		// that station's - without playing it
+		int row = services_model->Find(sid, LISTED_SERVICE::scids_none);
+		if(row == -1)
+			return;
+		SetPADService(services_model->At(row));
+		ShowPADGraph();
+	});
+
 	ann_window = new EDIScopeQtAnnouncementsWindow(this);
 	connect(ann_window, &EDIScopeQtAnnouncementsWindow::Closed, this, [this]() {btn_ann->setChecked(false);});
 	connect(ann_window, &EDIScopeQtAnnouncementsWindow::FIGAnalysisRequested, this, [this]() {
@@ -779,6 +818,11 @@ void EDIScopeQt::InitWidgets() {
 	});
 
 	InitMarginWindow();
+	pad_window = new EDIScopeQtPADWindow(this, stations_monitor);
+	connect(pad_window, &EDIScopeQtToolWindow::Closed, this, [this]() {HideToolWindow(pad_window);});
+	connect(pad_window, &EDIScopeQtToolWindow::BackRequested, this, [this]() {GoBack(pad_window);});
+	connect(&pad_timer, &QTimer::timeout, this, &EDIScopeQt::UpdatePADColumn);
+	pad_timer.start(1000);
 	InitSideBar();
 	SetOneWindow(QSettings().value("appearance/one_window", false).toBool());
 
@@ -904,6 +948,11 @@ std::string EDIScopeQt::ServiceDetailCellText(const LISTED_SERVICE& service, int
 		if(!service.subchannel.IsNone() && !service.subchannel.pl.empty())
 			text = std::to_string(service.subchannel.bitrate) + " kBit/s";
 		break;
+	case EDIScopeQtServicesModel::COL_PAD: {	// every station's, over the last 10 s
+		std::map<int, PAD_RATES>::const_iterator it = service.is_audio ? pad_rates.find(service.audio_service.subchid) : pad_rates.end();
+		if(it != pad_rates.end())
+			text = QString::number(it->second.total, 'f', 1).toStdString() + " kBit/s";
+		break; }
 	case EDIScopeQtServicesModel::COL_FORMAT:	// only known for the currently playing sub-channel, while it is being decoded
 		if(service.is_audio && service.audio_service.subchid == current_audio_format_subchid)
 			text = current_audio_format.codec;
@@ -927,37 +976,44 @@ std::string EDIScopeQt::ServiceDetailCellText(const LISTED_SERVICE& service, int
 				text = FICDecoder::ConvertPTYToString(pty, ensemble.inter_table_id);
 		}
 		break;
-	case EDIScopeQtServicesModel::COL_SPI_SI:	// SPI Service Information present for this SId
-		if(service.sid != LISTED_SERVICE::sid_none) {
-			for(const SPI_SERVICE& spi_service : spi_info.services) {
-				if(spi_service.has_dab_bearer && spi_service.sid == (uint32_t) service.sid) {
-					text = "\xE2\x9C\x93";	// U+2713 CHECK MARK
-					break;
-				}
-			}
-		}
-		break;
-	case EDIScopeQtServicesModel::COL_SPI_PI:	// at least one day's SPI Programme Information present for this SId
-		if(service.sid != LISTED_SERVICE::sid_none) {
-			for(const std::pair<const std::pair<uint32_t,std::string>,SPI_SCHEDULE>& kv : spi_schedules) {
-				if(kv.first.first == (uint32_t) service.sid) {
-					text = "\xE2\x9C\x93";
-					break;
-				}
-			}
-		}
-		break;
-	case EDIScopeQtServicesModel::COL_RDNS: {	// RadioDNS: a checkmark only when fully resolved
-		if(service.sid != LISTED_SERVICE::sid_none) {
-			int scids = service.IsPrimary() ? 0 : service.scids;
-			std::map<std::pair<int,int>,RDNS_RESULT>::const_iterator it = rdns_results.find(std::make_pair(service.sid, scids));
-			if(it != rdns_results.end() && it->second.FullyResolved())
-				text = "\xE2\x9C\x93";
-		}
-		break; }
 	}
 
 	return text;
+}
+
+int EDIScopeQt::PADWarningSize() const {
+	return services_view->iconSize().isValid() ? services_view->iconSize().height() : services_view->style()->pixelMetric(QStyle::PM_SmallIconSize);
+}
+
+bool EDIScopeQt::PADWarningAt(const QPoint& viewport_pos, LISTED_SERVICE& service) const {
+	QModelIndex index = services_view->indexAt(viewport_pos);
+	if(!index.isValid() || index.column() != EDIScopeQtServicesModel::COL_PAD)
+		return false;
+	const LISTED_SERVICE& s = services_model->At(services_proxy->mapToSource(index).row());
+	if(!ServicePADIssues(s).Any())
+		return false;
+
+	// where the style draws the cell's icon
+	QStyleOptionViewItem option;
+	option.initFrom(services_view->viewport());
+	option.rect = services_view->visualRect(index);
+	option.features = QStyleOptionViewItem::HasDecoration | QStyleOptionViewItem::HasDisplay;
+	option.decorationSize = QSize(PADWarningSize(), PADWarningSize());
+	option.decorationPosition = QStyleOptionViewItem::Left;
+	option.decorationAlignment = Qt::AlignCenter;
+	option.displayAlignment = Qt::AlignLeft | Qt::AlignVCenter;
+	option.text = index.data().toString();
+	option.font = services_view->font();
+	QRect icon = services_view->style()->subElementRect(QStyle::SE_ItemViewItemDecoration, &option, services_view);
+	if(!icon.adjusted(-3, -3, 3, 3).contains(viewport_pos))
+		return false;
+	service = s;
+	return true;
+}
+
+PAD_ISSUES EDIScopeQt::ServicePADIssues(const LISTED_SERVICE& service) const {
+	std::map<int, PAD_RATES>::const_iterator it = service.is_audio ? pad_rates.find(service.audio_service.subchid) : pad_rates.end();
+	return it != pad_rates.end() ? it->second.issues : PAD_ISSUES();
 }
 
 std::string EDIScopeQt::ServiceToolTip(const LISTED_SERVICE& service) const {
@@ -1002,6 +1058,13 @@ int EDIScopeQt::ServicesTableColumnCompare(const LISTED_SERVICE& sa, const LISTE
 		int va = (!sa.subchannel.IsNone() && !sa.subchannel.pl.empty()) ? sa.subchannel.bitrate : INT_MAX;
 		int vb = (!sb.subchannel.IsNone() && !sb.subchannel.pl.empty()) ? sb.subchannel.bitrate : INT_MAX;
 		return va < vb ? -1 : (va > vb ? 1 : 0); }
+	case EDIScopeQtServicesModel::COL_PAD: {	// unknown sorts last
+		auto value = [this](const LISTED_SERVICE& s) {
+			std::map<int, PAD_RATES>::const_iterator it = s.is_audio ? pad_rates.find(s.audio_service.subchid) : pad_rates.end();
+			return it != pad_rates.end() ? it->second.total : 1e9f;
+		};
+		float va = value(sa), vb = value(sb);
+		return va < vb ? -1 : (va > vb ? 1 : 0); }
 	case EDIScopeQtServicesModel::COL_SAMPLERATE: {	// only known for the currently playing sub-channel - unknown sorts last
 		int va = (sa.is_audio && sa.audio_service.subchid == current_audio_format_subchid && current_audio_format.samplerate_khz) ? (int) current_audio_format.samplerate_khz : INT_MAX;
 		int vb = (sb.is_audio && sb.audio_service.subchid == current_audio_format_subchid && current_audio_format.samplerate_khz) ? (int) current_audio_format.samplerate_khz : INT_MAX;
@@ -1012,10 +1075,6 @@ int EDIScopeQt::ServicesTableColumnCompare(const LISTED_SERVICE& sa, const LISTE
 }
 
 void EDIScopeQt::OnServicesHeaderClicked(int column) {
-	// S/P/R are just presence checkmarks, not a value worth sorting by
-	if(EDIScopeQtServicesModel::IsCheckmarkColumn(column))
-		return;
-
 	Qt::SortOrder order = Qt::AscendingOrder;
 	if(services_proxy->sortColumn() == column && services_proxy->sortOrder() == Qt::AscendingOrder)
 		order = Qt::DescendingOrder;
@@ -1087,6 +1146,8 @@ void EDIScopeQt::UpdateCUBar() {
 
 // --- service selection -----------------------------------------------------------------
 void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
+	SetPADService(service);
+
 	// (re)set title/record button
 	if(!service.IsNone()) {
 		setWindowTitle(QString::fromStdString(FICDecoder::ConvertLabelToUTF8(service.label, nullptr)) + " - EDIScope");
@@ -1112,7 +1173,7 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 		current_audio_format_subchid = AUDIO_SERVICE::subchid_none;
 		services_model->RefreshAll();
 
-		panel_dl->setEnabled(false);
+		label_dl->setEnabled(false);
 		label_dl->clear();
 		panel_dl->setToolTip(QString());
 		dl_plus->ClearDLPlusInfo();
@@ -2147,29 +2208,24 @@ void EDIScopeQt::InitSideBar() {
 	auto tooltip = [](const QString& name, const QString& details) {return name + (details.isEmpty() ? QString() : "\n" + details);};
 	side_entries = {
 		{nullptr, nullptr, nullptr, Kind::HOME},
-		{nullptr, links_window, btn_links, Kind::LINKS},
-		{nullptr, rdns_window, btn_rdns, Kind::RDNS},
+		{nullptr, stations_window, btn_stations, Kind::STATIONS},
 		{nullptr, spi_window, btn_spi, Kind::SPI},
+		{nullptr, rdns_window, btn_rdns, Kind::RDNS},
+		{nullptr, links_window, btn_links, Kind::LINKS},
 		{nullptr, ann_window, btn_ann, Kind::ANNOUNCEMENTS},
 		{nullptr, mnsc_window, btn_mnsc, Kind::MNSC},
 		{nullptr, fig_window, btn_fig, Kind::FIG},
-		{nullptr, stations_window, btn_stations, Kind::STATIONS},
-		{nullptr, margin_window, nullptr, Kind::MARGIN},
 	};
 	QActionGroup *group = new QActionGroup(side_bar);
 	group->setExclusive(true);
 	for(SIDE_ENTRY& entry : side_entries) {
-		if(entry.icon == Kind::MARGIN)
-			side_bar->addSeparator();
 		entry.action = side_bar->addAction(QString());
 		entry.action->setCheckable(true);
 		group->addAction(entry.action);
 		if(!entry.window)
 			entry.action->setToolTip(tooltip("Home", "The services, Dynamic Label, audio and slideshow"));
-		else if(entry.button)
-			entry.action->setToolTip(tooltip(entry.button->text(), entry.button->toolTip()));
 		else
-			entry.action->setToolTip(tooltip("EDI margin", "How far ahead of its own timestamp each EDI frame arrives, over the last 3 hours"));
+			entry.action->setToolTip(tooltip(entry.button->text(), entry.button->toolTip()));
 
 		EDIScopeQtToolWindow *window = entry.window;
 		QPushButton *button = entry.button;
@@ -2178,10 +2234,8 @@ void EDIScopeQt::InitSideBar() {
 				// the tool shown closed: back to the main view
 				if(EDIScopeQtToolWindow *shown = qobject_cast<EDIScopeQtToolWindow*>(pages->currentWidget()))
 					shown->Dismiss();
-			} else if(button) {
-				button->setChecked(true);	// as from the Tools menu
 			} else {
-				ShowMarginGraph();
+				button->setChecked(true);	// as from the Tools menu
 			}
 			UpdateSideBar();	// e.g. the page already shown clicked again: still checked
 		});
@@ -2208,16 +2262,20 @@ void EDIScopeQt::SetOneWindow(bool enabled) {
 	for(const SIDE_ENTRY& entry : side_entries)
 		if(entry.window && (entry.window->isVisible() || (entry.button && entry.button->isChecked())))
 			entry.window->Dismiss();
+	// the pages without an icon of their own (opened from the margin indicator / the Dynamic Label title)
+	for(EDIScopeQtToolWindow *window : {static_cast<EDIScopeQtToolWindow*>(margin_window), static_cast<EDIScopeQtToolWindow*>(pad_window)})
+		if(window->isVisible())
+			window->Dismiss();
 
 	for(const SIDE_ENTRY& entry : side_entries)
 		if(entry.window)
 			entry.window->SetEmbedded(enabled ? pages : nullptr);
+	margin_window->SetEmbedded(enabled ? pages : nullptr);
+	pad_window->SetEmbedded(enabled ? pages : nullptr);
 	pages->setCurrentIndex(0);
 
 	side_bar->setVisible(enabled);
 	ApplyToolbarShortcuts();
-	// the margin's Close button: a window's - a page is closed from the bar, as the others
-	margin_window->findChild<QDialogButtonBox*>()->setVisible(!enabled);
 	UpdateSideBar();
 }
 
@@ -2399,10 +2457,64 @@ void EDIScopeQt::ShowEnsembleInfo() {
 
 // --- EDI margin graph -----------------------------------------------------------------
 void EDIScopeQt::ShowMarginGraph() {
-	ShowToolWindow(margin_window);
+	ShowPageFrom(margin_window);
 	if(!margin_window->IsEmbedded())
 		margin_window->activateWindow();
 	margin_refresh();
+}
+
+void EDIScopeQt::ShowPageFrom(EDIScopeQtToolWindow *window) {
+	// already shown (e.g. the PAD of another service): back to where it was opened from still
+	QWidget *previous = pages->currentWidget();
+	if(window->IsEmbedded() && previous != window) {
+		EDIScopeQtToolWindow *tool = qobject_cast<EDIScopeQtToolWindow*>(previous);
+		window->SetBackPage(previous, tool ? tool->windowTitle() : QString("Home"));
+	}
+	ShowToolWindow(window);
+}
+
+void EDIScopeQt::GoBack(EDIScopeQtToolWindow *window) {
+	QWidget *target = window->BackPage();
+	EDIScopeQtToolWindow *tool = qobject_cast<EDIScopeQtToolWindow*>(target);
+	if(!tool) {
+		window->Dismiss();	// back to the main view
+		return;
+	}
+
+	// a tool with its own button (closed when this page was opened): opened again as from the bar
+	for(const SIDE_ENTRY& entry : side_entries) {
+		if(entry.window == tool && entry.button && !entry.button->isChecked()) {
+			entry.button->setChecked(true);
+			return;
+		}
+	}
+	ShowToolWindow(tool);	// another such page: keeps its own way back
+}
+
+void EDIScopeQt::ShowPADGraph() {
+	ShowPageFrom(pad_window);
+	if(!pad_window->IsEmbedded())
+		pad_window->activateWindow();
+}
+
+void EDIScopeQt::SetPADService(const LISTED_SERVICE& service) {
+	pad_window->SetService(service.IsNone() ? AUDIO_SERVICE::subchid_none : service.audio_service.subchid,
+			QString::fromStdString(FICDecoder::ConvertLabelToUTF8(service.label, nullptr)),
+			!service.subchannel.IsNone() && !service.subchannel.pl.empty() ? service.subchannel.bitrate : 0);
+}
+
+void EDIScopeQt::UpdatePADColumn() {
+	std::map<int, PAD_RATES> rates;
+	for(const LISTED_SERVICE& service : services_model->Services()) {
+		PAD_RATES r;
+		if(service.is_audio && !service.audio_service.IsNone() && !rates.count(service.audio_service.subchid) &&
+				stations_monitor->GetPADRates(service.audio_service.subchid, r))
+			rates[service.audio_service.subchid] = r;
+	}
+	if(rates.empty() && pad_rates.empty())
+		return;
+	pad_rates = rates;
+	services_model->RefreshColumn(EDIScopeQtServicesModel::COL_PAD);
 }
 
 void EDIScopeQt::InitMarginWindow() {
@@ -2431,6 +2543,8 @@ void EDIScopeQt::InitMarginWindow() {
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, margin_window);
 	connect(buttons, &QDialogButtonBox::rejected, margin_window, &EDIScopeQtToolWindow::Dismiss);
 	layout->addWidget(buttons);
+	margin_window->AddBackButton(layout);
+	connect(margin_window, &EDIScopeQtToolWindow::BackRequested, this, [this]() {GoBack(margin_window);});
 
 	// real time: refreshed twice a second, while shown
 	margin_refresh = [this, graph, stats]() {
@@ -2785,17 +2899,22 @@ void EDIScopeQt::closeEvent(QCloseEvent *event) {
 	mnsc_window->hide();
 	stations_window->hide();
 	margin_window->hide();
+	pad_window->hide();
 	QMetaObject::invokeMethod(qApp, []() {QCoreApplication::exit(0);}, Qt::QueuedConnection);
 }
 
 bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
-	// the status bar's details (tooltips), and the announcements indicator's (in the services
-	// title), shown as soon as the pointer is on them - as a slide's popup - and kept up to date
-	// while it stays there (e.g. the margin, updated 4 times a second)
-	for(QWidget *label : std::initializer_list<QWidget*>{status_connection, status_ensemble, status_datetime, margin_block, status_asu, status_fib,
-			panel_services->TitleBox()}) {
-		if(watched != label)
-			continue;
+	// the status bar's details (tooltips), the announcements indicator's (in the services title)
+	// and the side bar icons' names, shown as soon as the pointer is on them - as a slide's
+	// popup - and kept up to date while it stays there (e.g. the margin, updated 4 times a second)
+	QWidget *label = nullptr;
+	for(QWidget *instant : std::initializer_list<QWidget*>{status_connection, status_ensemble, status_datetime, margin_block, status_asu, status_fib,
+			panel_services->TitleBox(), panel_dl->TitleBox()})
+		if(watched == instant)
+			label = instant;
+	if(!label && side_bar && watched->parent() == side_bar)
+		label = qobject_cast<QToolButton*>(watched);
+	if(label) {
 		switch(event->type()) {
 		case QEvent::Enter:
 		case QEvent::ToolTip:	// instead of Qt's own, delayed one
@@ -2822,6 +2941,48 @@ bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
 
 	if((watched == status_edi_delay || watched == margin_block) && event->type() == QEvent::MouseButtonRelease) {
 		ShowMarginGraph();
+		return true;
+	}
+
+	// the PAD warning in the services list: that service's PAD graph - without selecting (playing) it
+	if(watched == services_view->viewport()) {
+		LISTED_SERVICE service;
+		switch(event->type()) {
+		case QEvent::MouseMove: {
+			bool hovered = PADWarningAt(static_cast<QMouseEvent*>(event)->position().toPoint(), service);
+			if(hovered != pad_warning_hovered) {
+				pad_warning_hovered = hovered;
+				if(hovered)
+					services_view->viewport()->setCursor(Qt::PointingHandCursor);
+				else
+					services_view->viewport()->unsetCursor();
+			}
+			break; }
+		case QEvent::Leave:
+			if(pad_warning_hovered) {
+				pad_warning_hovered = false;
+				services_view->viewport()->unsetCursor();
+			}
+			break;
+		case QEvent::MouseButtonPress:
+		case QEvent::MouseButtonDblClick:
+		case QEvent::MouseButtonRelease: {
+			QMouseEvent *mouse = static_cast<QMouseEvent*>(event);
+			if(mouse->button() != Qt::LeftButton || !PADWarningAt(mouse->position().toPoint(), service))
+				break;
+			if(event->type() == QEvent::MouseButtonRelease) {
+				SetPADService(service);
+				ShowPADGraph();
+			}
+			return true;	// not selected
+			}
+		default:
+			break;
+		}
+	}
+
+	if(watched == panel_dl->TitleBox() && event->type() == QEvent::MouseButtonRelease) {
+		ShowPADGraph();
 		return true;
 	}
 
@@ -3065,7 +3226,6 @@ void EDIScopeQt::StopSPIService() {
 	spi_logo_data.clear();
 	spi_schedules.clear();
 	spi_group_info = SPI_GROUP_INFORMATION();
-	services_model->RefreshAll();	// clears the S/P columns' checkmarks too
 	spi_window->Clear();
 	spi_window->SetSPIStatus(-1);
 }
@@ -3078,12 +3238,12 @@ void EDIScopeQt::OnChangeDynamicLabel(const DL_STATE& dl) {
 
 		// skip unsupported charsets
 		if(!charset_name.empty()) {
-			panel_dl->setEnabled(true);
+			label_dl->setEnabled(true);
 			label_dl->setText(QString::fromStdString(label));
 			panel_dl->setToolTip("Charset: " + QString::fromStdString(charset_name));
 		}
 	} else {
-		panel_dl->setEnabled(true);
+		label_dl->setEnabled(true);
 		label_dl->clear();
 		panel_dl->setToolTip(QString());
 	}
@@ -3234,7 +3394,6 @@ void EDIScopeQt::StartRDNSTest(int sid, int scids, int ecc, int eid) {
 			self->rdns_pending.erase(key);
 			self->rdns_results[key] = result;
 			self->ArchiveRDNSLogos(eid, sid, result);
-			self->services_model->RefreshAll();	// refreshes the R column's checkmark
 			if(self->rdns_window->isVisible())
 				self->rdns_window->UpdateResult(sid, scids, result);
 		}, Qt::QueuedConnection);
@@ -3582,7 +3741,6 @@ void EDIScopeQt::SPIObjectCompleted(const MOT_DIR_OBJECT& info, const std::vecto
 			PostFromEngine([this, si]() {
 				spi_info = si;
 				ArchiveSPILogos();
-				services_model->RefreshAll();	// refreshes the S column's checkmarks
 				if(spi_window->isVisible())
 					spi_window->Update(spi_info, spi_logo_data);
 			});
@@ -3612,7 +3770,6 @@ void EDIScopeQt::SPIObjectCompleted(const MOT_DIR_OBJECT& info, const std::vecto
 			PostFromEngine([this, schedule]() {
 				if(schedule.has_scope_service) {
 					spi_schedules[std::make_pair(schedule.sid, SPIDecoder::FormatDate(schedule.scope_start))] = schedule;
-					services_model->RefreshAll();	// refreshes the P column's checkmarks
 				}
 				if(spi_window->isVisible())
 					spi_window->UpdateSchedule(schedule);

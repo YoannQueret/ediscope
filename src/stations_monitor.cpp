@@ -19,6 +19,7 @@
 #include "stations_monitor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
@@ -28,11 +29,18 @@
 // decoding can't keep up, and new data is dropped
 static const size_t QUEUE_MAX_BYTES = 4 * 1024 * 1024;
 static const double SILENCE_DBFS = -60.0;
+static const double FRAME_MS = 24.0;
+static const size_t SUPERFRAME_FRAMES = 5;
+
+static int64_t SteadyNowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 
 // --- StationsMonitor::Station -----------------------------------------------------------------
 StationsMonitor::Station::Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio) :
-		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1) {
+		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1), pad_synced(false),
+		frames_since_pad_sample(0), frames_since_pad_field(0) {
 	Reset();
 }
 
@@ -63,6 +71,13 @@ void StationsMonitor::Station::Reset() {
 	// the label and slide are gone: a new serial, so that the window clears them
 	state.dl_serial = dl_serial + 1;
 	state.slide_serial = slide_serial + 1;
+
+	pad_synced = false;
+	frame_pad = PAD_USAGE();
+	pad_frames.clear();
+	frames_since_pad_sample = 0;
+	pad_history.clear();
+	pad_issue_frames.clear();
 }
 
 void StationsMonitor::Station::SetDecodeAudio(bool decode_audio) {
@@ -77,6 +92,14 @@ void StationsMonitor::Station::SetDecodeAudio(bool decode_audio) {
 	dec.reset();
 	dec.reset(CreateDecoder(audio_service, this, decode_audio));
 	peaks_dbfs.clear();
+	// not recorded until synced again: those frames would count as without PAD - and the frames
+	// recorded so far dropped, as the superframes (each one's PAD all at once) are no longer
+	// aligned with them: a window over both could count one superframe too many
+	pad_synced = false;
+	frame_pad = PAD_USAGE();
+	pad_frames.clear();
+	frames_since_pad_sample = 0;
+	pad_decoder->ForgetPrevious();	// AUs lost meanwhile: not an X-PAD continued wrongly
 }
 
 void StationsMonitor::Station::SetSLSAppType(int sls_app_type) {
@@ -119,7 +142,80 @@ void StationsMonitor::Station::PutAudio(const uint8_t *data, size_t len) {
 }
 
 void StationsMonitor::Station::ProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t *fpad_data) {
+	// the PAD fields of a whole superframe (or more) lost: the X-PAD before is not the previous one
+	if(frames_since_pad_field > SUPERFRAME_FRAMES)
+		pad_decoder->ForgetPrevious();
+	frames_since_pad_field = 0;
+
 	pad_decoder->Process(xpad_data, xpad_len, exact_xpad_len, fpad_data);
+	frame_pad.Add(pad_decoder->LastUsage());
+	pad_synced = true;
+}
+
+void StationsMonitor::Station::AudioError(const std::string& /*hint*/) {
+	// DAB+: an AU with a CRC error, its PAD field lost (MP2: its CRC doesn't cover the PAD, which
+	// is processed anyway)
+	if(audio_service.dab_plus)
+		pad_decoder->ForgetPrevious();
+}
+
+void StationsMonitor::Station::Feed(const uint8_t *data, size_t len) {
+	frames_since_pad_field++;
+	if(dec)
+		dec->Feed(data, len);
+	RecordPADFrame();
+}
+
+void StationsMonitor::Station::RecordPADFrame() {
+	if(!pad_synced)
+		return;
+	if(frame_pad.issues.Any()) {
+		int64_t now = SteadyNowMs();
+		pad_issue_frames.emplace_back(now, frame_pad.issues);
+		while(now - pad_issue_frames.front().first > PAD_ISSUES_MS)
+			pad_issue_frames.pop_front();
+	}
+	pad_frames.push_back(frame_pad);
+	frame_pad = PAD_USAGE();
+	while(pad_frames.size() > PAD_LONG_FRAMES)
+		pad_frames.pop_front();
+
+	if(++frames_since_pad_sample < PAD_SHORT_FRAMES)
+		return;
+	frames_since_pad_sample = 0;
+	PAD_RATES rates;
+	if(!GetPADRates(PAD_SHORT_FRAMES, rates))
+		return;
+	int64_t now = SteadyNowMs();
+	pad_history.emplace_back(now, rates);
+	while(!pad_history.empty() && now - pad_history.front().first > PAD_HISTORY_MS)
+		pad_history.pop_front();
+}
+
+bool StationsMonitor::Station::GetPADRates(size_t frames, PAD_RATES& rates) const {
+	// whole superframes only
+	frames = std::min(frames, pad_frames.size()) / SUPERFRAME_FRAMES * SUPERFRAME_FRAMES;
+	if(!frames)
+		return false;
+	PAD_USAGE sum;
+	for(size_t i = pad_frames.size() - frames; i < pad_frames.size(); i++)
+		sum.Add(pad_frames[i]);
+	const double factor = 8.0 / (frames * FRAME_MS);	// bytes -> kbit/s
+	rates.total = sum.total * factor;
+	rates.dls = sum.dls * factor;
+	rates.mot = sum.mot * factor;
+	rates.other = sum.other * factor;
+	rates.issues = sum.issues;
+	return true;
+}
+
+PAD_ISSUES StationsMonitor::Station::GetRecentPADIssues() const {
+	PAD_ISSUES issues;
+	int64_t now = SteadyNowMs();
+	for(const std::pair<int64_t, PAD_ISSUES>& frame : pad_issue_frames)
+		if(now - frame.first <= PAD_ISSUES_MS)
+			issues.Add(frame.second);
+	return issues;
 }
 
 void StationsMonitor::Station::PADChangeDynamicLabel(const DL_STATE& dl) {
@@ -147,6 +243,9 @@ void StationsMonitor::Station::TakeState(STATION_STATE& state) {
 		state.slide = this->state.slide;
 		state.slide_serial = this->state.slide_serial;
 	}
+
+	state.pad_known = GetPADRates(PAD_SHORT_FRAMES, state.pad);
+	state.pad_issues = GetRecentPADIssues();
 }
 
 
@@ -244,6 +343,25 @@ bool StationsMonitor::GetSlide(int subchid, MOT_FILE& slide) {
 	std::lock_guard<std::mutex> lock(stations_mutex);
 	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
 	return it != stations.end() && it->second->GetSlide(slide);
+}
+
+bool StationsMonitor::GetPADRates(int subchid, PAD_RATES& rates) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
+	if(it == stations.end() || !it->second->GetPADRates(PAD_LONG_FRAMES, rates))
+		return false;
+	rates.issues = it->second->GetRecentPADIssues();	// not just since the last resync
+	return true;
+}
+
+bool StationsMonitor::GetPADHistory(int subchid, pad_history_t& history, bool& now_known, PAD_RATES& now) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
+	if(it == stations.end())
+		return false;
+	history = it->second->GetPADHistory();
+	now_known = it->second->GetPADRates(PAD_SHORT_FRAMES, now);
+	return true;
 }
 
 void StationsMonitor::FeedSubchannel(int subchid, const uint8_t *data, size_t len) {

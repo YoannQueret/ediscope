@@ -20,7 +20,10 @@
 #define EDISCOPE_QT_TOOL_WINDOW_H_
 
 #include <QColor>
+#include <QBoxLayout>
 #include <QIcon>
+#include <QPointer>
+#include <QPushButton>
 #include <QSize>
 #include <QStackedWidget>
 #include <QWidget>
@@ -37,6 +40,10 @@ private:
 	bool positioned;
 	QStackedWidget *pages;		// the main window's pages it is one of - nullptr: a window of its own
 	QSize window_size;			// as a window, before becoming a page
+	QPushButton *back_button;	// a page opened from several others (EDI margin, PAD) - else nullptr
+	QPointer<QWidget> back_page;	// the page it was opened from (as a page)
+
+	void UpdateBackButton();
 protected:
 	// the main window: not the Qt parent (as long as it is a window of its own), so that this
 	// window can go below it, and be maximised/minimised on its own
@@ -57,8 +64,15 @@ public:
 	// a page of the main window (one of these pages), or - nullptr - a window of its own again
 	void SetEmbedded(QStackedWidget *pages);
 	bool IsEmbedded() const {return pages != nullptr;}
+
+	// a "back" button on top of the layout (as a page only): to the page it was opened from
+	void AddBackButton(QBoxLayout *layout);
+	// the page it is opened from, named on the button - nullptr: none (the button hidden)
+	void SetBackPage(QWidget *page, const QString& name);
+	QWidget* BackPage() const {return back_page;}
 signals:
 	void Closed();
+	void BackRequested();
 };
 
 
@@ -69,6 +83,10 @@ namespace EDIScopeQtToolIcon {
 	enum class Kind {HOME, STATIONS, LINKS, RDNS, SPI, ANNOUNCEMENTS, MNSC, FIG, MARGIN};
 
 	QIcon Make(Kind kind, int size, const QColor& color_off, const QColor& color_on);
+
+	// a warning (e.g. a PAD conformance fault): a filled triangle with an exclamation mark, in the
+	// theme's warning colour - the shape tells it, not just the colour
+	QPixmap Warning(int size);
 }
 
 #endif /* EDISCOPE_QT_TOOL_WINDOW_H_ */

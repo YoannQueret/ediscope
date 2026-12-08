@@ -61,6 +61,7 @@
 #include "ediscope_qt_mnsc.h"
 #include "ediscope_qt_stations.h"
 #include "ediscope_qt_tool_window.h"
+#include "ediscope_qt_pad.h"
 #include "stations_monitor.h"
 #include "ediscope_qt_image_archive.h"
 #include "ediscope_qt_margin.h"
@@ -238,6 +239,9 @@ private:
 	void SetOneWindow(bool enabled);
 	// a tool window opened (shown and raised - or its page shown, the tool shown before closed) or closed
 	void ShowToolWindow(EDIScopeQtToolWindow *window);
+	// a page opened from several others (EDI margin, PAD): it remembers the page shown before, for its back button
+	void ShowPageFrom(EDIScopeQtToolWindow *window);
+	void GoBack(EDIScopeQtToolWindow *window);
 	void HideToolWindow(EDIScopeQtToolWindow *window);
 
 	// FIG repetition analysis - started the first time its window is opened for the current source
@@ -310,6 +314,17 @@ private:
 	EDIScopeQtToolWindow *margin_window;
 	std::function<void()> margin_refresh;
 	void InitMarginWindow();
+
+	// the PAD of every station (from the stations monitor): over the last 10 s in the services table
+	// (refreshed every second), over time for the selected service (a click on the Dynamic Label
+	// title) - a tool window as the margin's
+	std::map<int, PAD_RATES> pad_rates;	// by sub-channel
+	QTimer pad_timer;
+	void UpdatePADColumn();
+	EDIScopeQtPADWindow *pad_window;
+	void ShowPADGraph();
+	// the service the PAD window shows: the one selected - or a station picked in the Stations window
+	void SetPADService(const LISTED_SERVICE& service);
 	void ShowEnsembleInfo();
 	QString EnsembleInfoText(QString *label = nullptr);
 
@@ -420,6 +435,13 @@ private:
 
 	// services table
 	std::string ServiceDetailCellText(const LISTED_SERVICE& service, int column) const;
+	// its PAD's conformance faults over the last 10 s (see pad_rates)
+	PAD_ISSUES ServicePADIssues(const LISTED_SERVICE& service) const;
+	// the warning in front of the PAD value in the services list (faults): its size, and the
+	// service whose warning is at this point of the list's viewport - a click opens its PAD graph
+	int PADWarningSize() const;
+	bool PADWarningAt(const QPoint& viewport_pos, LISTED_SERVICE& service) const;
+	bool pad_warning_hovered = false;
 	std::string ServiceToolTip(const LISTED_SERVICE& service) const;
 	int ServicesTableColumnCompare(const LISTED_SERVICE& a, const LISTED_SERVICE& b, int column) const;
 	void OnServicesHeaderClicked(int column);

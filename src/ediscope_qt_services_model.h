@@ -39,20 +39,21 @@ class EDIScopeQtServicesModel : public QAbstractTableModel {
 	Q_OBJECT
 public:
 	enum Column {
-		COL_SUBCHID, COL_SID, COL_ECC, COL_LABEL, COL_SHORT_LABEL, COL_CUS, COL_PROTECTION, COL_BITRATE,
-		COL_FORMAT, COL_SAMPLERATE, COL_AUDIO_MODE, COL_LANGUAGE, COL_PTY, COL_SPI_SI, COL_SPI_PI, COL_RDNS,
+		COL_SUBCHID, COL_SID, COL_ECC, COL_LABEL, COL_SHORT_LABEL, COL_CUS, COL_PROTECTION, COL_BITRATE, COL_PAD,
+		COL_FORMAT, COL_SAMPLERATE, COL_AUDIO_MODE, COL_LANGUAGE, COL_PTY,
 		COL_SLOT,	// hidden: the default (slot) order of the services
 		COL_COUNT
 	};
-	static bool IsCheckmarkColumn(int column) {return column == COL_SPI_SI || column == COL_SPI_PI || column == COL_RDNS;}
 
 	typedef std::function<std::string(const LISTED_SERVICE&, int)> TextProvider;
-	typedef std::function<std::string(const LISTED_SERVICE&)> ToolTipProvider;
+	typedef std::function<std::string(const LISTED_SERVICE&, int)> ToolTipProvider;
+	typedef std::function<QVariant(const LISTED_SERVICE&, int)> DecorationProvider;
 	typedef std::function<int(const LISTED_SERVICE&, const LISTED_SERVICE&, int)> CompareProvider;
 private:
 	std::vector<LISTED_SERVICE> services;
 	TextProvider text_provider;
 	ToolTipProvider tooltip_provider;
+	DecorationProvider decoration_provider;
 	CompareProvider compare_provider;
 
 	int AppendRow(const LISTED_SERVICE& service);
@@ -62,6 +63,7 @@ public:
 
 	void SetTextProvider(TextProvider provider) {text_provider = provider;}
 	void SetToolTipProvider(ToolTipProvider provider) {tooltip_provider = provider;}
+	void SetDecorationProvider(DecorationProvider provider) {decoration_provider = provider;}
 	void SetCompareProvider(CompareProvider provider) {compare_provider = provider;}
 
 	int rowCount(const QModelIndex& parent = QModelIndex()) const override;
@@ -80,6 +82,7 @@ public:
 	void Clear();
 	// recomputes every cell (after state the providers depend on has changed)
 	void RefreshAll();
+	void RefreshColumn(int column);
 	// adds/updates/removes the non-playable rows of the data-only sub-channels
 	void RebuildDataSubchannelRows(const std::map<int, FIC_SUBCHANNEL>& known_subchannels, const std::map<int, uint32_t>& known_data_service_sids);
 

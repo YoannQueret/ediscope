@@ -62,6 +62,8 @@ private:
 	QLabel *label_value;
 	QLabel *mode_value;
 	QLabel *bitrate_value;
+	QLabel *pad_value;
+	QLabel *pad_warning;
 	QLabel *samplerate_value;
 	QLabel *slide_label;
 	EDIScopeQtStationLevelMeter *meter;
@@ -101,6 +103,7 @@ public:
 	static const int min_width = 560;
 signals:
 	void Clicked();
+	void PADGraphClicked();
 };
 
 
@@ -153,6 +156,7 @@ public:
 	void ApplyTheme();
 signals:
 	void StationClicked(int sid);
+	void PADGraphRequested(int sid);
 };
 
 #endif /* EDISCOPE_QT_STATIONS_H_ */

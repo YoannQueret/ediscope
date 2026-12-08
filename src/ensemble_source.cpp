@@ -200,6 +200,7 @@ int EnsembleSource::Main() {
 		connected_once = true;
 		PrintSource();
 		int result = ReadLoop();
+		bool silent = no_data_timeout;
 
 #ifdef _WIN32
 		CloseInput();
@@ -213,8 +214,14 @@ int EnsembleSource::Main() {
 		if(!IsReconnectable() || do_exit)
 			return result;
 
-		fprintf(stderr, "EnsembleSource: connection lost, reconnecting in %ds...\n", RECONNECT_DELAY_S);
 		observer->EnsembleInputInterrupted();
+		if(silent) {
+			// the server answered (the connection was established): a new connection right away
+			fprintf(stderr, "EnsembleSource: no data for %ds, reconnecting...\n", NO_DATA_TIMEOUT_S);
+			observer->EnsembleConnectionState(SourceConnectionState::CONNECTING, "No data for " + std::to_string(NO_DATA_TIMEOUT_S) + " s");
+			continue;
+		}
+		fprintf(stderr, "EnsembleSource: connection lost, reconnecting in %ds...\n", RECONNECT_DELAY_S);
 		observer->EnsembleConnectionState(SourceConnectionState::CONNECTING, "Connection lost");
 		if(!WaitBeforeReconnect())
 			return 0;
@@ -255,9 +262,18 @@ int EnsembleSource::ReadLoop() {
 	size_t filled = 0;
 	size_t sync_skipped = 0;
 
+	no_data_timeout = false;
+	std::chrono::steady_clock::time_point last_frame = std::chrono::steady_clock::now();
+
 	while(!do_exit) {
 		// use loop to do some regular work
 		observer->EnsembleDoRegularWork();
+
+		// checked at least every 100 ms (the wait for input below)
+		if(IsReconnectable() && std::chrono::steady_clock::now() - last_frame > std::chrono::seconds(NO_DATA_TIMEOUT_S)) {
+			no_data_timeout = true;
+			return 0;
+		}
 
 #ifdef _WIN32
 		int read_result = ReadInput(&ensemble_frame[filled], ensemble_frame.size() - filled);
@@ -352,6 +368,7 @@ int EnsembleSource::ReadLoop() {
 			}
 			if(frame_completed) {
 				ensemble_frames_count++;
+				last_frame = std::chrono::steady_clock::now();
 
 				// if present, update progress every 500ms
 				if(ensemble_bytes_total && ensemble_frames_count * 24 >= ensemble_progress_next_ms) {
