@@ -19,7 +19,6 @@
 #include "ediscope_qt_fig.h"
 #include "ediscope_qt_theme.h"
 
-#include <QCloseEvent>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -201,8 +200,7 @@ void EDIScopeQtFIGHistogram::paintEvent(QPaintEvent* /*event*/) {
 
 // --- EDIScopeQtFIGWindow -----------------------------------------------------------------
 EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snapshot_provider) :
-		QWidget(nullptr, Qt::Window), snapshot_provider(snapshot_provider), positioned(false) {
-	main_window = parent;
+		EDIScopeQtToolWindow(parent), snapshot_provider(snapshot_provider) {
 	setWindowTitle("FIG Analysis");
 	resize(1100, 760);
 
@@ -366,19 +364,6 @@ EDIScopeQtFIGWindow::EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snaps
 	connect(&refresh_timer, &QTimer::timeout, this, &EDIScopeQtFIGWindow::Refresh);
 }
 
-void EDIScopeQtFIGWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden; the main window un-toggles its button
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
 void EDIScopeQtFIGWindow::showEvent(QShowEvent *event) {
 	Refresh();
 	refresh_timer.start();
@@ -390,11 +375,7 @@ void EDIScopeQtFIGWindow::hideEvent(QHideEvent *event) {
 	QWidget::hideEvent(event);
 }
 
-void EDIScopeQtFIGWindow::AlignToParent() {
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
+void EDIScopeQtFIGWindow::PlaceFirstTime() {
 	// the size of the main window: room for the tables (the entities with their two verdicts and
 	// state, next to the histogram) as much as the main window has
 	resize(main_window->size());

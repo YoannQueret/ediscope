@@ -111,6 +111,11 @@ QMenu::separator { height: 1px; background: @border@; margin: 4px 6px; }
 
 QToolBar { background: @toolbar_bg@; border: none; border-bottom: 1px solid @border@; padding: 6px 10px; spacing: 8px; }
 QToolBar::separator { background: @input_border@; width: 1px; margin: 2px 6px; }
+QToolBar#sideBar { border: none; border-right: 1px solid @border@; padding: 8px 0px; spacing: 2px; }
+QToolBar#sideBar::separator { background: @border@; height: 1px; margin: 6px 10px; }
+QToolBar#sideBar QToolButton { background: transparent; border: none; border-left: 3px solid transparent; border-radius: 0px; padding: 9px 12px 9px 9px; margin: 0px; }
+QToolBar#sideBar QToolButton:hover { background: @input_bg@; }
+QToolBar#sideBar QToolButton:checked { background: @input_bg@; border-left-color: @accent@; }
 
 QStatusBar { background: @bar_bg@; color: @text_secondary@; border-top: 1px solid @border@; }
 QStatusBar::item { border: none; }

@@ -24,7 +24,6 @@
 
 #include <algorithm>
 
-#include <QCloseEvent>
 #include <QCursor>
 #include <QHBoxLayout>
 #include <QImage>
@@ -396,8 +395,7 @@ void EDIScopeQtStationTile::resizeEvent(QResizeEvent *event) {
 
 // --- EDIScopeQtStationsWindow -----------------------------------------------------------------
 EDIScopeQtStationsWindow::EDIScopeQtStationsWindow(QWidget *parent, StationsMonitor *monitor) :
-		QWidget(nullptr, Qt::Window), monitor(monitor), selected_sid(LISTED_SERVICE::sid_none), columns(0), positioned(false) {
-	main_window = parent;
+		EDIScopeQtToolWindow(parent), monitor(monitor), selected_sid(LISTED_SERVICE::sid_none), columns(0) {
 	setWindowTitle("Stations");
 	resize(1280, 760);
 
@@ -470,7 +468,7 @@ void EDIScopeQtStationsWindow::SetStations(const std::vector<STATION_INFO>& stat
 	tiles = new_tiles;
 	monitor->SetStations(configs);
 
-	summary_label->setText(QString("%1 station%2 - click a station to play it, click it again to stop. The audio levels are only measured while this window is open.")
+	summary_label->setText(QString("%1 station%2 - click a station to play it, click it again to stop. The audio levels are only measured while the stations are shown.")
 			.arg(tiles.size()).arg(tiles.size() == 1 ? "" : "s"));
 	empty_label->setVisible(tiles.empty());
 	scroll_area->setVisible(!tiles.empty());
@@ -519,19 +517,6 @@ bool EDIScopeQtStationsWindow::eventFilter(QObject *watched, QEvent *event) {
 	return QWidget::eventFilter(watched, event);
 }
 
-void EDIScopeQtStationsWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden; the main window un-toggles its button (and stops the decoding)
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
 void EDIScopeQtStationsWindow::showEvent(QShowEvent *event) {
 	Relayout(true);
 	Refresh();
@@ -542,14 +527,6 @@ void EDIScopeQtStationsWindow::showEvent(QShowEvent *event) {
 void EDIScopeQtStationsWindow::hideEvent(QHideEvent *event) {
 	refresh_timer.stop();
 	QWidget::hideEvent(event);
-}
-
-void EDIScopeQtStationsWindow::AlignToParent() {
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
 void EDIScopeQtStationsWindow::ApplyTheme() {

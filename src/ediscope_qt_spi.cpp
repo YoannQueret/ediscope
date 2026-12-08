@@ -24,7 +24,7 @@
 #include <ctime>
 #include <iterator>
 
-#include <QCloseEvent>
+#include <QHideEvent>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -141,8 +141,7 @@ void EDIScopeQtSPITimeline::paintEvent(QPaintEvent* /*event*/) {
 
 
 // --- EDIScopeQtSPIWindow -----------------------------------------------------------------
-EDIScopeQtSPIWindow::EDIScopeQtSPIWindow(QWidget *parent) : QWidget(nullptr, Qt::Window), positioned(false) {
-	main_window = parent;
+EDIScopeQtSPIWindow::EDIScopeQtSPIWindow(QWidget *parent) : EDIScopeQtToolWindow(parent) {
 	setWindowTitle("SPI / EPG");
 
 	QVBoxLayout *layout = new QVBoxLayout(this);
@@ -214,29 +213,6 @@ EDIScopeQtSPIWindow::EDIScopeQtSPIWindow(QWidget *parent) : QWidget(nullptr, Qt:
 	resize(20 + cards_per_row * CARD_WIDTH + (cards_per_row - 1) * 10 + 60, 860);	// 4 cards per row
 
 	Clear();
-}
-
-void EDIScopeQtSPIWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden, so its content survives; the main window un-toggles its button
-	popup->hide();
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
-void EDIScopeQtSPIWindow::AlignToParent() {
-	// only once, the first time the window is shown - afterwards it stays wherever the user left it
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
 std::string EDIScopeQtSPIWindow::PickName(const std::map<std::string,std::string>& names) {
@@ -440,6 +416,12 @@ bool EDIScopeQtSPIWindow::eventFilter(QObject *watched, QEvent *event) {
 		}
 	}
 	return QWidget::eventFilter(watched, event);
+}
+
+void EDIScopeQtSPIWindow::hideEvent(QHideEvent *event) {
+	// closed (or another page shown, in the "everything in one window" mode): no logo left floating
+	popup->hide();
+	QWidget::hideEvent(event);
 }
 
 void EDIScopeQtSPIWindow::RebuildProgrammeSelector() {

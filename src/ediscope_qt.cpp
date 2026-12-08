@@ -59,6 +59,7 @@
 #include <QStatusBar>
 #include <QStyleHints>
 #include <QToolBar>
+#include <QActionGroup>
 #include <QToolTip>
 #include <QPlainTextEdit>
 #include <QScrollBar>
@@ -314,7 +315,8 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 EDIScopeQt::~EDIScopeQt() {
 	qApp->removeEventFilter(this);
 
-	// the tool windows have no Qt parent (so that they can go below this one): deleted here
+	// the tool windows have no Qt parent (so that they can go below this one - unless they are
+	// pages of this one): deleted here
 	delete links_window;
 	delete rdns_window;
 	delete spi_window;
@@ -459,7 +461,7 @@ QWidget* EDIScopeQt::InitToolBar() {
 	label_record->setMinimumWidth(70);
 	toolbar->addWidget(label_record);
 
-	toolbar->addSeparator();
+	shortcuts_separator = toolbar->addSeparator();
 
 	// shortcuts to the tool windows - which ones (3 at most) is set in the settings window
 	btn_links = new QPushButton("Links", toolbar);
@@ -727,7 +729,11 @@ void EDIScopeQt::InitWidgets() {
 
 	central_layout->addLayout(lower_layout, 0);
 
-	setCentralWidget(central);
+	// the main view: the first page - the tool windows being the next ones, in the "everything in
+	// one window" mode
+	pages = new QStackedWidget(this);
+	pages->addWidget(central);
+	setCentralWidget(pages);
 
 	links_window = new EDIScopeQtLinksWindow(this);
 	connect(links_window, &EDIScopeQtLinksWindow::Closed, this, [this]() {btn_links->setChecked(false);});
@@ -767,10 +773,14 @@ void EDIScopeQt::InitWidgets() {
 	connect(ann_window, &EDIScopeQtAnnouncementsWindow::Closed, this, [this]() {btn_ann->setChecked(false);});
 	connect(ann_window, &EDIScopeQtAnnouncementsWindow::FIGAnalysisRequested, this, [this]() {
 		if(btn_fig->isChecked())
-			fig_window->raise();
+			ShowToolWindow(fig_window);
 		else
 			btn_fig->setChecked(true);
 	});
+
+	InitMarginWindow();
+	InitSideBar();
+	SetOneWindow(QSettings().value("appearance/one_window", false).toBool());
 
 	// status bar
 	QFont mono = EDIScopeQtTheme::MonoFont();
@@ -1931,6 +1941,15 @@ void EDIScopeQt::ShowSettings() {
 	theme_layout->addStretch(1);
 	layout->addLayout(theme_layout);
 
+	// everything in one window
+	QCheckBox *one_window_check = new QCheckBox("Everything in one window", &dialog);
+	one_window_check->setChecked(one_window);
+	layout->addWidget(one_window_check);
+	QLabel *one_window_note = new QLabel("The tools open inside the main window, one at a time, picked from a bar of icons on its left.", &dialog);
+	one_window_note->setWordWrap(true);
+	EDIScopeQtTheme::SetRole(one_window_note, "muted");
+	layout->addWidget(one_window_note);
+
 	// new version check
 	QCheckBox *update_check = new QCheckBox("Check for a new version at startup", &dialog);
 	update_check->setChecked(QSettings().value("update/check", true).toBool());
@@ -2003,15 +2022,20 @@ void EDIScopeQt::ShowSettings() {
 		layout->addWidget(box);
 		boxes.emplace_back(tool.first, box);
 	}
-	auto enforce_max = [boxes]() {
+	QLabel *shortcuts_note = new QLabel("None in the one-window mode: the bar on the left has every tool.", &dialog);
+	EDIScopeQtTheme::SetRole(shortcuts_note, "muted");
+	layout->addWidget(shortcuts_note);
+	auto enforce_max = [boxes, one_window_check, shortcuts_note]() {
 		int checked = 0;
 		for(const auto& b : boxes)
 			checked += b.second->isChecked();
 		for(const auto& b : boxes)
-			b.second->setEnabled(b.second->isChecked() || checked < 3);
+			b.second->setEnabled(!one_window_check->isChecked() && (b.second->isChecked() || checked < 3));
+		shortcuts_note->setVisible(one_window_check->isChecked());
 	};
 	for(const auto& b : boxes)
 		connect(b.second, &QCheckBox::toggled, &dialog, enforce_max);
+	connect(one_window_check, &QCheckBox::toggled, &dialog, enforce_max);
 	enforce_max();
 
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
@@ -2053,6 +2077,10 @@ void EDIScopeQt::ShowSettings() {
 	settings.setValue("toolbar/shortcuts", shortcuts);
 	ApplyToolbarShortcuts();
 
+	settings.setValue("appearance/one_window", one_window_check->isChecked());
+	if(one_window_check->isChecked() != one_window)
+		SetOneWindow(one_window_check->isChecked());
+
 	EDIScopeQtTheme::Theme theme = EDIScopeQtTheme::ThemeFromName(theme_combo->currentData().toString());
 	settings.setValue("appearance/theme", EDIScopeQtTheme::ThemeName(theme));
 	if(theme != EDIScopeQtTheme::Current())
@@ -2076,6 +2104,7 @@ void EDIScopeQt::ApplyTheme(EDIScopeQtTheme::Theme theme) {
 	ann_window->ApplyTheme();
 	mnsc_window->ApplyTheme();
 	stations_window->ApplyTheme();
+	UpdateSideBarIcons();
 }
 
 QStringList EDIScopeQt::ToolbarShortcuts() {
@@ -2086,34 +2115,154 @@ QStringList EDIScopeQt::ToolbarShortcuts() {
 }
 
 void EDIScopeQt::ApplyToolbarShortcuts() {
-	QStringList shortcuts = ToolbarShortcuts();
-	for(const std::pair<const QString, QAction*>& kv : shortcut_actions)
+	// none in the one-window mode: the bar on the left has every tool
+	QStringList shortcuts = one_window ? QStringList() : ToolbarShortcuts();
+	bool any = false;
+	for(const std::pair<const QString, QAction*>& kv : shortcut_actions) {
 		kv.second->setVisible(shortcuts.contains(kv.first));
+		any |= shortcuts.contains(kv.first);
+	}
+	shortcuts_separator->setVisible(any);
+}
+
+
+// --- everything in one window -----------------------------------------------------------------
+void EDIScopeQt::InitSideBar() {
+	side_bar = new QToolBar("Tools", this);
+	side_bar->setObjectName("sideBar");
+	// its own margins (style sheet): a tool bar reads them when built - not again when polished
+	side_bar->ensurePolished();
+	QEvent style_change(QEvent::StyleChange);
+	QCoreApplication::sendEvent(side_bar, &style_change);
+	side_bar->setMovable(false);
+	side_bar->setFloatable(false);
+	side_bar->setContextMenuPolicy(Qt::PreventContextMenu);
+	side_bar->setOrientation(Qt::Vertical);
+	side_bar->setIconSize(QSize(24, 24));
+	side_bar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+	addToolBar(Qt::LeftToolBarArea, side_bar);
+
+	// the icon alone - its name (and what it shows) in its tooltip
+	using Kind = EDIScopeQtToolIcon::Kind;
+	auto tooltip = [](const QString& name, const QString& details) {return name + (details.isEmpty() ? QString() : "\n" + details);};
+	side_entries = {
+		{nullptr, nullptr, nullptr, Kind::HOME},
+		{nullptr, links_window, btn_links, Kind::LINKS},
+		{nullptr, rdns_window, btn_rdns, Kind::RDNS},
+		{nullptr, spi_window, btn_spi, Kind::SPI},
+		{nullptr, ann_window, btn_ann, Kind::ANNOUNCEMENTS},
+		{nullptr, mnsc_window, btn_mnsc, Kind::MNSC},
+		{nullptr, fig_window, btn_fig, Kind::FIG},
+		{nullptr, stations_window, btn_stations, Kind::STATIONS},
+		{nullptr, margin_window, nullptr, Kind::MARGIN},
+	};
+	QActionGroup *group = new QActionGroup(side_bar);
+	group->setExclusive(true);
+	for(SIDE_ENTRY& entry : side_entries) {
+		if(entry.icon == Kind::MARGIN)
+			side_bar->addSeparator();
+		entry.action = side_bar->addAction(QString());
+		entry.action->setCheckable(true);
+		group->addAction(entry.action);
+		if(!entry.window)
+			entry.action->setToolTip(tooltip("Home", "The services, Dynamic Label, audio and slideshow"));
+		else if(entry.button)
+			entry.action->setToolTip(tooltip(entry.button->text(), entry.button->toolTip()));
+		else
+			entry.action->setToolTip(tooltip("EDI margin", "How far ahead of its own timestamp each EDI frame arrives, over the last 3 hours"));
+
+		EDIScopeQtToolWindow *window = entry.window;
+		QPushButton *button = entry.button;
+		connect(entry.action, &QAction::triggered, this, [this, window, button]() {
+			if(!window) {
+				// the tool shown closed: back to the main view
+				if(EDIScopeQtToolWindow *shown = qobject_cast<EDIScopeQtToolWindow*>(pages->currentWidget()))
+					shown->Dismiss();
+			} else if(button) {
+				button->setChecked(true);	// as from the Tools menu
+			} else {
+				ShowMarginGraph();
+			}
+			UpdateSideBar();	// e.g. the page already shown clicked again: still checked
+		});
+	}
+	UpdateSideBarIcons();
+	UpdateSideBar();
+}
+
+void EDIScopeQt::UpdateSideBarIcons() {
+	for(const SIDE_ENTRY& entry : side_entries)
+		entry.action->setIcon(EDIScopeQtToolIcon::Make(entry.icon, side_bar->iconSize().width(), EDIScopeQtTheme::text_secondary, EDIScopeQtTheme::accent));
+}
+
+void EDIScopeQt::UpdateSideBar() {
+	for(const SIDE_ENTRY& entry : side_entries)
+		entry.action->setChecked(entry.window ? pages->currentWidget() == entry.window : pages->currentIndex() == 0);
+}
+
+void EDIScopeQt::SetOneWindow(bool enabled) {
+	one_window = enabled;
+
+	// the tools open are closed first: one at most is shown in this mode - and the other way
+	// round, a page would come back as a window at an odd place
+	for(const SIDE_ENTRY& entry : side_entries)
+		if(entry.window && (entry.window->isVisible() || (entry.button && entry.button->isChecked())))
+			entry.window->Dismiss();
+
+	for(const SIDE_ENTRY& entry : side_entries)
+		if(entry.window)
+			entry.window->SetEmbedded(enabled ? pages : nullptr);
+	pages->setCurrentIndex(0);
+
+	side_bar->setVisible(enabled);
+	ApplyToolbarShortcuts();
+	// the margin's Close button: a window's - a page is closed from the bar, as the others
+	margin_window->findChild<QDialogButtonBox*>()->setVisible(!enabled);
+	UpdateSideBar();
+}
+
+void EDIScopeQt::ShowToolWindow(EDIScopeQtToolWindow *window) {
+	if(!window->IsEmbedded()) {
+		window->AlignToParent();
+		window->show();
+		window->raise();
+		return;
+	}
+
+	// one page at a time: the tool shown before is closed (its button un-toggled)
+	EDIScopeQtToolWindow *previous = qobject_cast<EDIScopeQtToolWindow*>(pages->currentWidget());
+	pages->setCurrentWidget(window);
+	if(previous && previous != window)
+		previous->Dismiss();
+	UpdateSideBar();
+}
+
+void EDIScopeQt::HideToolWindow(EDIScopeQtToolWindow *window) {
+	if(window->IsEmbedded() && pages->currentWidget() == window)
+		pages->setCurrentIndex(0);
+	window->hide();
+	UpdateSideBar();
 }
 
 
 // --- FIG analysis window -----------------------------------------------------------------
 void EDIScopeQt::OnFIGToggled(bool checked) {
 	if(!checked) {
-		fig_window->hide();
+		HideToolWindow(fig_window);
 		return;
 	}
-	fig_window->AlignToParent();
 	if(!fig_analysis_running)
 		StartFIGAnalysis();
-	fig_window->show();
-	fig_window->raise();
+	ShowToolWindow(fig_window);
 }
 
 // --- announcements window -----------------------------------------------------------------
 void EDIScopeQt::OnAnnouncementsToggled(bool checked) {
 	if(!checked) {
-		ann_window->hide();
+		HideToolWindow(ann_window);
 		return;
 	}
-	ann_window->AlignToParent();
-	ann_window->show();
-	ann_window->raise();
+	ShowToolWindow(ann_window);
 }
 
 // --- ensemble information -----------------------------------------------------------------
@@ -2250,14 +2399,15 @@ void EDIScopeQt::ShowEnsembleInfo() {
 
 // --- EDI margin graph -----------------------------------------------------------------
 void EDIScopeQt::ShowMarginGraph() {
-	if(margin_window) {
-		margin_window->show();
-		margin_window->raise();
+	ShowToolWindow(margin_window);
+	if(!margin_window->IsEmbedded())
 		margin_window->activateWindow();
-		return;
-	}
+	margin_refresh();
+}
 
-	margin_window = new QWidget(nullptr, Qt::Window);
+void EDIScopeQt::InitMarginWindow() {
+	margin_window = new EDIScopeQtToolWindow(this);
+	connect(margin_window, &EDIScopeQtToolWindow::Closed, this, [this]() {HideToolWindow(margin_window);});
 	margin_window->setWindowTitle("EDI margin");
 	margin_window->resize(1150, 520);
 	QVBoxLayout *layout = new QVBoxLayout(margin_window);
@@ -2279,11 +2429,11 @@ void EDIScopeQt::ShowMarginGraph() {
 	layout->addWidget(graph, 1);
 
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, margin_window);
-	connect(buttons, &QDialogButtonBox::rejected, margin_window, &QWidget::hide);
+	connect(buttons, &QDialogButtonBox::rejected, margin_window, &EDIScopeQtToolWindow::Dismiss);
 	layout->addWidget(buttons);
 
 	// real time: refreshed twice a second, while shown
-	auto refresh = [this, graph, stats]() {
+	margin_refresh = [this, graph, stats]() {
 		if(!margin_window->isVisible())
 			return;
 		int64_t now = SteadyNowMs();
@@ -2321,12 +2471,8 @@ void EDIScopeQt::ShowMarginGraph() {
 				.arg(ms(min_v)).arg(ms(max_v)));
 	};
 	QTimer *refresh_timer = new QTimer(margin_window);
-	connect(refresh_timer, &QTimer::timeout, margin_window, refresh);
+	connect(refresh_timer, &QTimer::timeout, margin_window, [this]() {margin_refresh();});
 	refresh_timer->start(500);
-
-	EDIScopeQtTheme::CenterOnWindow(margin_window, this);	// the first time only - then it stays where left
-	margin_window->show();
-	refresh();
 }
 
 
@@ -2430,12 +2576,10 @@ void EDIScopeQt::OnStationsToggled(bool checked) {
 	// window is open, being by far the most expensive part
 	stations_monitor->SetDecodeAudio(checked);
 	if(!checked) {
-		stations_window->hide();
+		HideToolWindow(stations_window);
 		return;
 	}
-	stations_window->AlignToParent();
-	stations_window->show();
-	stations_window->raise();
+	ShowToolWindow(stations_window);
 }
 
 void EDIScopeQt::UpdateStations() {
@@ -2463,12 +2607,10 @@ void EDIScopeQt::UpdateStations() {
 // --- MNSC window -----------------------------------------------------------------
 void EDIScopeQt::OnMNSCToggled(bool checked) {
 	if(!checked) {
-		mnsc_window->hide();
+		HideToolWindow(mnsc_window);
 		return;
 	}
-	mnsc_window->AlignToParent();
-	mnsc_window->show();
-	mnsc_window->raise();
+	ShowToolWindow(mnsc_window);
 }
 
 void EDIScopeQt::MNSCTSCMessage(const MNSC_TSC& tsc) {
@@ -2642,8 +2784,7 @@ void EDIScopeQt::closeEvent(QCloseEvent *event) {
 	ann_window->hide();
 	mnsc_window->hide();
 	stations_window->hide();
-	if(margin_window)
-		margin_window->hide();
+	margin_window->hide();
 	QMetaObject::invokeMethod(qApp, []() {QCoreApplication::exit(0);}, Qt::QueuedConnection);
 }
 
@@ -2692,7 +2833,7 @@ bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
 
 	if(watched == status_asu && event->type() == QEvent::MouseButtonRelease && status_asu->property("link").toBool()) {
 		if(btn_ann->isChecked())
-			ann_window->raise();
+			ShowToolWindow(ann_window);
 		else
 			btn_ann->setChecked(true);
 		return true;
@@ -2956,11 +3097,10 @@ void EDIScopeQt::OnChangeDynamicLabel(const DL_STATE& dl) {
 // --- Links window -----------------------------------------------------------------
 void EDIScopeQt::OnLinksToggled(bool checked) {
 	if(!checked) {
-		links_window->hide();
+		HideToolWindow(links_window);
 		return;
 	}
 
-	links_window->AlignToParent();
 	links_window->SetEnsembleEid(ensemble.eid);
 	// Service linking, Frequency Information and OE Services are decoded as soon as they're seen
 	// on the FIC, independently of this window ever being open - replay whatever is already known
@@ -2971,8 +3111,7 @@ void EDIScopeQt::OnLinksToggled(bool checked) {
 	for(const fic_oe_services_t::value_type& kv : oe_services)
 		links_window->UpdateOEService(kv.first, kv.second);
 	links_window->SetServices(BuildLinksServiceList());
-	links_window->show();
-	links_window->raise();
+	ShowToolWindow(links_window);
 }
 
 std::vector<EDIScopeQtLinksWindow::SERVICE_ENTRY> EDIScopeQt::BuildLinksServiceList() const {
@@ -3026,38 +3165,34 @@ std::vector<EDIScopeQtLinksWindow::SERVICE_ENTRY> EDIScopeQt::BuildLinksServiceL
 // --- SPI window -----------------------------------------------------------------
 void EDIScopeQt::OnSPIToggled(bool checked) {
 	if(!checked) {
-		spi_window->hide();
+		HideToolWindow(spi_window);
 		return;
 	}
 
 	// everything is decoded as soon as it's seen, independently of this window ever being open -
 	// replay whatever is already known
-	spi_window->AlignToParent();
 	spi_window->SetKnownServiceNames(known_service_names);
 	spi_window->Update(spi_info, spi_logo_data);
 	for(const std::pair<const std::pair<uint32_t,std::string>,SPI_SCHEDULE>& kv : spi_schedules)
 		spi_window->UpdateSchedule(kv.second);
 	spi_window->UpdateGroupInformation(spi_group_info, spi_logo_data);
-	spi_window->show();
-	spi_window->raise();
+	ShowToolWindow(spi_window);
 }
 
 
 // --- RadioDNS -----------------------------------------------------------------
 void EDIScopeQt::OnRDNSToggled(bool checked) {
 	if(!checked) {
-		rdns_window->hide();
+		HideToolWindow(rdns_window);
 		return;
 	}
 
-	rdns_window->AlignToParent();
 	rdns_window->SetServices(BuildRDNSServiceList());
 	// services are tested automatically as soon as they're known, independently of this window
 	// ever being open - replay whatever was already found out about them in the meantime
 	for(const std::pair<const std::pair<int,int>,RDNS_RESULT>& kv : rdns_results)
 		rdns_window->UpdateResult(kv.first.first, kv.first.second, kv.second);
-	rdns_window->show();
-	rdns_window->raise();
+	ShowToolWindow(rdns_window);
 }
 
 std::vector<EDIScopeQtRDNSWindow::SERVICE_ENTRY> EDIScopeQt::BuildRDNSServiceList() const {

@@ -29,6 +29,7 @@
 #include <QWidget>
 
 #include "mnsc_decoder.h"
+#include "ediscope_qt_tool_window.h"
 
 
 // --- EDIScopeQtMNSCWindow -----------------------------------------------------------------
@@ -36,12 +37,9 @@
 // (ETS 300 799 annex A.3.2.1): one row per transmitter address, and every change of the values
 // signalled for an address. It is fed all the time (not only while visible), so it covers the
 // whole connection
-class EDIScopeQtMNSCWindow : public QWidget {
+class EDIScopeQtMNSCWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	struct ENTRY {
 		MNSC_TSC tsc;
 		unsigned long messages;
@@ -66,7 +64,6 @@ private:
 	bool dirty;
 
 	QTimer refresh_timer;
-	bool positioned;
 
 	QLabel *summary_label;
 	QTableWidget *transmitters_view;
@@ -75,7 +72,6 @@ private:
 	void Refresh();
 	void Export();
 protected:
-	void closeEvent(QCloseEvent *event) override;
 	void showEvent(QShowEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
 public:
@@ -85,18 +81,12 @@ public:
 	void AddCRCError();
 	void Clear();
 
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
-
 	// re-colours what was coloured when filled, after a theme change
 	void ApplyTheme() {dirty = true; if(isVisible()) Refresh();}
 
 	static QString AddressString(uint16_t address);
 	static QString OffsetString(int offset_delay_us);
 	static QString FlagsString(uint16_t flags);
-signals:
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_MNSC_H_ */

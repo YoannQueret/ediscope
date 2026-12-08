@@ -31,6 +31,7 @@
 #include <QWidget>
 
 #include "fic_decoder.h"
+#include "ediscope_qt_tool_window.h"
 
 
 // --- EDIScopeQtAnnouncementsWindow -----------------------------------------------------------------
@@ -39,7 +40,7 @@
 // 0/25), the history of every announcement and the consistency checks of the signalling. It is
 // fed all the time (not only while visible), so the history and the checks cover the whole
 // connection; the repetition rates themselves are measured by the FIG analysis
-class EDIScopeQtAnnouncementsWindow : public QWidget {
+class EDIScopeQtAnnouncementsWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 public:
 	struct SERVICE_ENTRY {
@@ -53,9 +54,6 @@ public:
 
 	enum class Severity {INFO, WARNING, ERROR};
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	struct EVENT {
 		QDateTime time;
 		QString fig;
@@ -93,7 +91,6 @@ private:
 	std::map<QString, FINDING> findings;	// key: FIG + entity + text
 
 	QTimer tick_timer;
-	bool positioned;
 
 	// widgets
 	QLabel *summary_label;
@@ -120,7 +117,6 @@ private:
 	std::vector<const SERVICE_ENTRY*> ClusterMembers(uint8_t cid) const;
 	static QString ClusterName(uint8_t cid);
 protected:
-	void closeEvent(QCloseEvent *event) override;
 	void showEvent(QShowEvent *event) override;
 public:
 	EDIScopeQtAnnouncementsWindow(QWidget *parent);
@@ -132,9 +128,6 @@ public:
 	void UpdateOESwitching(uint32_t key, const FIC_OE_ASW_CLUSTER& cluster);
 	void Clear();
 
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
-
 	// re-colours what was coloured when filled (states, severities), after a theme change
 	void ApplyTheme() {history_shown_serial = 0; if(isVisible()) Refresh();}
 
@@ -144,8 +137,6 @@ public:
 	static QColor SeverityColor(Severity severity);
 signals:
 	void FIGAnalysisRequested();
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_ANNOUNCEMENTS_H_ */

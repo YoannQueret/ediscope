@@ -21,7 +21,6 @@
 
 #include <algorithm>
 
-#include <QCloseEvent>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -113,8 +112,7 @@ static QString Time(const QDateTime& time) {
 
 // --- EDIScopeQtAnnouncementsWindow -----------------------------------------------------------------
 EDIScopeQtAnnouncementsWindow::EDIScopeQtAnnouncementsWindow(QWidget *parent) :
-		QWidget(nullptr, Qt::Window), ensemble_known(false), history_serial(1), history_shown_serial(0), positioned(false) {
-	main_window = parent;
+		EDIScopeQtToolWindow(parent), ensemble_known(false), history_serial(1), history_shown_serial(0) {
 	setWindowTitle("Announcements");
 	resize(1100, 680);
 
@@ -230,30 +228,9 @@ EDIScopeQtAnnouncementsWindow::EDIScopeQtAnnouncementsWindow(QWidget *parent) :
 	Refresh();
 }
 
-void EDIScopeQtAnnouncementsWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden; the main window un-toggles its button
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
 void EDIScopeQtAnnouncementsWindow::showEvent(QShowEvent *event) {
 	Refresh();
 	QWidget::showEvent(event);
-}
-
-void EDIScopeQtAnnouncementsWindow::AlignToParent() {
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
 QString EDIScopeQtAnnouncementsWindow::TypesString(uint16_t flags) {

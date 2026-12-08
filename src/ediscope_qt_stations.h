@@ -30,6 +30,7 @@
 #include <QWidget>
 
 #include "stations_monitor.h"
+#include "ediscope_qt_tool_window.h"
 
 class EDIScopeQtImagePopup;
 
@@ -108,7 +109,7 @@ signals:
 // as decoded by the StationsMonitor - all the time, but for their audio level: only while the
 // window is open. A click on one plays it, on the one playing stops it - the same selection as
 // the main window's services table
-class EDIScopeQtStationsWindow : public QWidget {
+class EDIScopeQtStationsWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 public:
 	struct STATION_INFO {
@@ -119,16 +120,12 @@ public:
 		int bitrate_kbps;	// 0: unknown
 	};
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	StationsMonitor *monitor;
 	std::vector<EDIScopeQtStationTile*> tiles;	// in the order shown
 	int selected_sid;
 	int columns;
 
 	QTimer refresh_timer;
-	bool positioned;
 
 	QLabel *summary_label;
 	QScrollArea *scroll_area;
@@ -139,7 +136,6 @@ private:
 	void Refresh();
 	void Relayout(bool force);
 protected:
-	void closeEvent(QCloseEvent *event) override;
 	void showEvent(QShowEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
 	bool eventFilter(QObject *watched, QEvent *event) override;
@@ -153,14 +149,9 @@ public:
 	// a new source: the monitor and the tiles start from scratch
 	void Clear();
 
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
-
 	// re-colours what is drawn, after a theme change
 	void ApplyTheme();
 signals:
-	// the user closed the window (it is only hidden)
-	void Closed();
 	void StationClicked(int sid);
 };
 

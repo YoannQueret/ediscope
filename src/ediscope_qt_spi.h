@@ -32,6 +32,7 @@
 #include <QWidget>
 
 #include "spi_decoder.h"
+#include "ediscope_qt_tool_window.h"
 
 class EDIScopeQtImagePopup;
 
@@ -64,12 +65,9 @@ public:
 // of cards, 4 per row, one per service: name, DAB bearer and logos), "Programme" (PI: a per-service
 // day timeline) and "Groups" (GI: a grid of cards, one per programme group) - plus "XML" (any of
 // the three, reconstructed as readable XML, picked via a dropdown)
-class EDIScopeQtSPIWindow : public QWidget {
+class EDIScopeQtSPIWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	static const int cards_per_row = 4;
 	static const int logos_per_row = 3;	// leaves each logo room for its caption
 
@@ -95,7 +93,6 @@ private:
 	// SId -> best-known FIC label, a fallback when SPI's own SI doesn't describe that service
 	std::map<uint32_t,std::string> known_service_names;
 
-	bool positioned;
 
 	static std::string PickName(const std::map<std::string,std::string>& names);
 	static std::string BestName(const std::map<std::string,std::string>& long_names, const std::map<std::string,std::string>& medium_names, const std::map<std::string,std::string>& short_names);
@@ -113,12 +110,9 @@ private:
 	void RedrawXML();
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
-	void closeEvent(QCloseEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 public:
 	EDIScopeQtSPIWindow(QWidget *parent);
-
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
 
 	void Update(const SPI_SERVICE_INFORMATION& info, const std::map<std::string,std::vector<uint8_t>>& logo_data);
 	void UpdateSchedule(const SPI_SCHEDULE& schedule);
@@ -128,9 +122,6 @@ public:
 	// here" from "SPI found, its Service Information has just not come round in the carousel yet"
 	void SetSPIStatus(int subchid);
 	void Clear();
-signals:
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_SPI_H_ */

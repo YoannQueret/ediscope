@@ -51,6 +51,7 @@ set(ediscope_qt_sources
     ediscope_qt_announcements.cpp
     ediscope_qt_mnsc.cpp
     ediscope_qt_stations.cpp
+    ediscope_qt_tool_window.cpp
     ediscope_qt_image_archive.cpp
     ediscope_qt_margin.cpp
     )

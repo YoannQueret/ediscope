@@ -28,6 +28,7 @@
 #include <QWidget>
 
 #include "fig_analyzer.h"
+#include "ediscope_qt_tool_window.h"
 
 
 // --- EDIScopeQtFIGHistogram -----------------------------------------------------------------
@@ -55,18 +56,14 @@ public:
 // event), an overview of every FIG seen, the bursts (CEI, announcements) and the anomalies of the
 // input (time base, FIB CRC errors, malformed fields). The analysis runs all
 // the time, the window only shows a snapshot of it, refreshed every second while visible
-class EDIScopeQtFIGWindow : public QWidget {
+class EDIScopeQtFIGWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 public:
 	typedef std::function<FIG_ANALYSIS_SNAPSHOT()> SnapshotProvider;
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	SnapshotProvider snapshot_provider;
 	FIG_ANALYSIS_SNAPSHOT snapshot;
 	QTimer refresh_timer;
-	bool positioned;
 
 	QLabel *summary_label;
 	QLabel *capacity_label;
@@ -99,14 +96,11 @@ private:
 	static void FillEvents(QTableWidget *table, const std::vector<FIG_ANALYSIS_EVENT>& events, bool full);
 	static void SelectEvent(QTableWidget *table, const QString& key);
 protected:
-	void closeEvent(QCloseEvent *event) override;
+	void PlaceFirstTime() override;
 	void showEvent(QShowEvent *event) override;
 	void hideEvent(QHideEvent *event) override;
 public:
 	EDIScopeQtFIGWindow(QWidget *parent, SnapshotProvider snapshot_provider);
-
-	// gives the window the size of the main window, centred on it - only the first time it is shown
-	void AlignToParent();
 
 	// re-colours what was coloured when filled (verdicts, summary), after a theme change
 	void ApplyTheme() {if(isVisible()) Refresh();}
@@ -115,8 +109,6 @@ public:
 	static QColor VerdictColor(FIGVerdict verdict);
 signals:
 	void ResetRequested();
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_FIG_H_ */

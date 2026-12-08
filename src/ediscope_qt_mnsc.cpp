@@ -19,7 +19,6 @@
 #include "ediscope_qt_mnsc.h"
 #include "ediscope_qt_theme.h"
 
-#include <QCloseEvent>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -77,8 +76,7 @@ static QString Time(const QDateTime& time) {
 
 // --- EDIScopeQtMNSCWindow -----------------------------------------------------------------
 EDIScopeQtMNSCWindow::EDIScopeQtMNSCWindow(QWidget *parent) :
-		QWidget(nullptr, Qt::Window), changes_serial(1), changes_shown_serial(0), messages(0), crc_errors(0), dirty(true), positioned(false) {
-	main_window = parent;
+		EDIScopeQtToolWindow(parent), changes_serial(1), changes_shown_serial(0), messages(0), crc_errors(0), dirty(true) {
 	setWindowTitle("MNSC");
 	resize(1080, 680);
 
@@ -149,19 +147,6 @@ EDIScopeQtMNSCWindow::EDIScopeQtMNSCWindow(QWidget *parent) :
 	Refresh();
 }
 
-void EDIScopeQtMNSCWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden; the main window un-toggles its button
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
 void EDIScopeQtMNSCWindow::showEvent(QShowEvent *event) {
 	Refresh();
 	refresh_timer.start();
@@ -171,14 +156,6 @@ void EDIScopeQtMNSCWindow::showEvent(QShowEvent *event) {
 void EDIScopeQtMNSCWindow::hideEvent(QHideEvent *event) {
 	refresh_timer.stop();
 	QWidget::hideEvent(event);
-}
-
-void EDIScopeQtMNSCWindow::AlignToParent() {
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
 QString EDIScopeQtMNSCWindow::AddressString(uint16_t address) {

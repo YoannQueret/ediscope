@@ -23,6 +23,7 @@
 #include "eti_player.h"
 
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <list>
 #include <map>
@@ -40,8 +41,10 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
+#include <QStackedWidget>
 #include <QTableView>
 #include <QTimer>
+#include <QToolBar>
 #include <QToolButton>
 
 #include "ediscope_qt_theme.h"
@@ -57,6 +60,7 @@
 #include "ediscope_qt_announcements.h"
 #include "ediscope_qt_mnsc.h"
 #include "ediscope_qt_stations.h"
+#include "ediscope_qt_tool_window.h"
 #include "stations_monitor.h"
 #include "ediscope_qt_image_archive.h"
 #include "ediscope_qt_margin.h"
@@ -213,6 +217,28 @@ private:
 	static QStringList ToolbarShortcuts();	// "links", "rdns", "spi", "ann", "mnsc", "fig" - 3 at most
 	void ApplyToolbarShortcuts();
 	std::map<QString, QAction*> shortcut_actions;	// the toolbar's widget action of each shortcut button
+	QAction *shortcuts_separator;	// before them - hidden with them
+
+	// "everything in one window" (set in the settings): the tool windows are pages of the main
+	// window instead, picked - one at a time - from a bar of icons on its left; the top toolbar
+	// (source, playback) and the status bar stay
+	bool one_window = false;
+	QStackedWidget *pages;		// the main view first, then the tool windows when they are pages
+	QToolBar *side_bar;
+	struct SIDE_ENTRY {
+		QAction *action;
+		EDIScopeQtToolWindow *window;	// nullptr: the main view
+		QPushButton *button;			// the tool's toolbar button (and so Tools menu entry) - nullptr: none
+		EDIScopeQtToolIcon::Kind icon;
+	};
+	std::vector<SIDE_ENTRY> side_entries;
+	void InitSideBar();
+	void UpdateSideBarIcons();		// in the theme's colours
+	void UpdateSideBar();			// the page shown, checked
+	void SetOneWindow(bool enabled);
+	// a tool window opened (shown and raised - or its page shown, the tool shown before closed) or closed
+	void ShowToolWindow(EDIScopeQtToolWindow *window);
+	void HideToolWindow(EDIScopeQtToolWindow *window);
 
 	// FIG repetition analysis - started the first time its window is opened for the current source
 	// (or right away, if the window is open when a source starts), then runs until the source
@@ -280,9 +306,10 @@ private:
 	int64_t margin_valid_since_ms = 0;	// 0: no valid margin (yet/anymore)
 	int64_t margin_last_ms = 0;			// the last valid margin received - none for 2 s: it settles again
 	void ShowMarginGraph();
-	// its window - independent (not modal, no Qt parent: it can stay in view, go below the main
-	// window), created the first time, only hidden when closed
-	QWidget *margin_window = nullptr;
+	// its window - a tool window as the others, but without a toolbar button
+	EDIScopeQtToolWindow *margin_window;
+	std::function<void()> margin_refresh;
+	void InitMarginWindow();
 	void ShowEnsembleInfo();
 	QString EnsembleInfoText(QString *label = nullptr);
 

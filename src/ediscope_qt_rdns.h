@@ -34,6 +34,7 @@
 #include <QWidget>
 
 #include "radiodns.h"
+#include "ediscope_qt_tool_window.h"
 
 class EDIScopeQtImagePopup;
 
@@ -44,7 +45,7 @@ class EDIScopeQtImagePopup;
 // chain (DNS CNAME -> DNS SRV -> HTTP GET of the SI.xml) it got to - a "traceroute" for RadioDNS.
 // The main window owns the background resolution thread(s); this window only renders whatever it
 // is handed, and asks for a (re)test through TestRequested
-class EDIScopeQtRDNSWindow : public QWidget {
+class EDIScopeQtRDNSWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 public:
 	// one row of the services list, as handed in by the main window
@@ -56,9 +57,6 @@ public:
 		std::string label;
 	};
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	QStackedWidget *main_stack;	// "no service yet" message, or the list + detail
 	QTableWidget *services_list;
 	std::vector<SERVICE_ENTRY> services;
@@ -87,7 +85,6 @@ private:
 
 	std::map<std::pair<int,int>, RDNS_RESULT> results;	// (sid,scids) -> last known result
 	std::map<std::pair<int,int>, bool> pending;			// (sid,scids) -> test currently in flight
-	bool positioned;
 
 	static QListWidget* CreateLogoList(QWidget *parent);
 	void FillLogoList(QListWidget *list, const std::vector<RDNS_XML_LOGO>& logos);
@@ -99,12 +96,9 @@ private:
 	void RequestTest(const SERVICE_ENTRY& service);
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
-	void closeEvent(QCloseEvent *event) override;
+	void hideEvent(QHideEvent *event) override;
 public:
 	EDIScopeQtRDNSWindow(QWidget *parent);
-
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
 
 	// replaces the full service list (e.g. on open, or whenever the ensemble's services change) -
 	// keeps any already-known result for a (sid,scids) pair still present in the new list
@@ -118,8 +112,6 @@ public:
 	void ApplyTheme();
 signals:
 	void TestRequested(int sid, int scids, int ecc, int eid);
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_RDNS_H_ */

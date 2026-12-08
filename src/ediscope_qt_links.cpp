@@ -25,7 +25,6 @@
 
 #include <QApplication>
 #include <QClipboard>
-#include <QCloseEvent>
 #include <QMenu>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -38,10 +37,8 @@
 
 // --- EDIScopeQtLinksWindow -----------------------------------------------------------------
 EDIScopeQtLinksWindow::EDIScopeQtLinksWindow(QWidget *parent) :
-		QWidget(nullptr, Qt::Window),
-		ensemble_eid(-1),
-		positioned(false) {
-	main_window = parent;
+		EDIScopeQtToolWindow(parent),
+		ensemble_eid(-1) {
 	setWindowTitle("Links");
 	resize(900, 520);
 
@@ -185,29 +182,6 @@ void EDIScopeQtLinksWindow::SetCell(QTableWidget *table, int row, int column, co
 	// Detail list) grows taller than the others
 	item->setTextAlignment(Qt::AlignLeft | Qt::AlignTop);
 	table->setItem(row, column, item);
-}
-
-void EDIScopeQtLinksWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden, so its content survives; the main window un-toggles its button
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
-void EDIScopeQtLinksWindow::AlignToParent() {
-	// only once, the first time the window is shown - afterwards it stays wherever the user left
-	// it, it doesn't follow the main window around
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
 }
 
 void EDIScopeQtLinksWindow::SetEnsembleEid(int eid) {

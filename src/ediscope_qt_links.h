@@ -29,6 +29,7 @@
 #include <QWidget>
 
 #include "fic_decoder.h"
+#include "ediscope_qt_tool_window.h"
 
 
 // --- EDIScopeQtLinksWindow -----------------------------------------------------------------
@@ -39,7 +40,7 @@
 // frequencies for those alternatives. A service in a linkage set is only ever identified by SId
 // (or RDS PI-code etc.) - a DAB alternative's SId is cross-referenced against FIG 0/24 to find
 // which ensemble(s) carry it, and from there against FIG 0/21 to resolve an actual frequency
-class EDIScopeQtLinksWindow : public QWidget {
+class EDIScopeQtLinksWindow : public EDIScopeQtToolWindow {
 	Q_OBJECT
 public:
 	// one row of the services list, as handed in by the main window
@@ -49,9 +50,6 @@ public:
 		std::string label;
 	};
 private:
-	// the main window: not the Qt parent, so that this window can go below it, and be
-	// maximised/minimised on its own
-	QWidget *main_window;
 	QStackedWidget *main_stack;	// "no service yet" message, or the list + tabs
 	QTableWidget *services_list;
 	std::vector<SERVICE_ENTRY> services;
@@ -73,7 +71,6 @@ private:
 	std::map<int,FIC_FREQUENCY_INFO> freq_infos;			// FICDecoder::FrequencyInfoKey() -> info
 	std::map<int64_t,FIC_OE_SERVICE> oe_services;			// FICDecoder::OEServiceKey() -> service
 	int ensemble_eid;
-	bool positioned;
 
 	static QTableWidget* CreateTable(const QStringList& headers, QWidget *parent);
 	static QWidget* CreateEmptyPage(const QString& text, QWidget *parent);
@@ -101,13 +98,8 @@ private:
 	void ShowDetailForSelection();
 	void RebuildFrequenciesTab();
 	void RebuildOEServicesTab();
-protected:
-	void closeEvent(QCloseEvent *event) override;
 public:
 	EDIScopeQtLinksWindow(QWidget *parent);
-
-	// places the window centred on the main window - only the first time it is shown
-	void AlignToParent();
 
 	void SetEnsembleEid(int eid);
 	// replaces the full service list (e.g. on open, or whenever the ensemble's services change)
@@ -118,9 +110,6 @@ public:
 	void UpdateOEService(int64_t key, const FIC_OE_SERVICE& service);
 
 	void Clear();
-signals:
-	// the user closed the window (it is only hidden)
-	void Closed();
 };
 
 #endif /* EDISCOPE_QT_LINKS_H_ */

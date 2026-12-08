@@ -24,7 +24,7 @@
 
 #include <QApplication>
 #include <QClipboard>
-#include <QCloseEvent>
+#include <QHideEvent>
 #include <QDesktopServices>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -90,8 +90,7 @@ static QLabel* CreateTitle(QWidget *parent) {
 
 
 // --- EDIScopeQtRDNSWindow -----------------------------------------------------------------
-EDIScopeQtRDNSWindow::EDIScopeQtRDNSWindow(QWidget *parent) : QWidget(nullptr, Qt::Window), popup_item(nullptr), positioned(false) {
-	main_window = parent;
+EDIScopeQtRDNSWindow::EDIScopeQtRDNSWindow(QWidget *parent) : EDIScopeQtToolWindow(parent), popup_item(nullptr) {
 	setWindowTitle("RadioDNS");
 	resize(900, 560);
 
@@ -371,27 +370,10 @@ bool EDIScopeQtRDNSWindow::eventFilter(QObject *watched, QEvent *event) {
 	return QWidget::eventFilter(watched, event);
 }
 
-void EDIScopeQtRDNSWindow::closeEvent(QCloseEvent *event) {
-	// the application is quitting (the main window is gone): let it close for real
-	if(!main_window || !main_window->isVisible()) {
-		event->accept();
-		return;
-	}
-
-	// just hidden, so its content survives; the main window un-toggles its button
+void EDIScopeQtRDNSWindow::hideEvent(QHideEvent *event) {
+	// closed (or another page shown, in the "everything in one window" mode): no logo left floating
 	popup->hide();
-	hide();
-	event->ignore();
-	emit Closed();
-}
-
-void EDIScopeQtRDNSWindow::AlignToParent() {
-	// only once, the first time the window is shown - afterwards it stays wherever the user left it
-	if(positioned || !main_window)
-		return;
-	positioned = true;
-
-	EDIScopeQtTheme::CenterOnWindow(this, main_window);
+	QWidget::hideEvent(event);
 }
 
 bool EDIScopeQtRDNSWindow::IsStreamBearer(const std::string& id) {
