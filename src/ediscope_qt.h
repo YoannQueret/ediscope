@@ -244,16 +244,14 @@ private:
 	EDIScopeQtMNSCWindow *mnsc_window;
 	void OnMNSCToggled(bool checked);
 
-	// every audio service decoded at once - only while the window is open
+	// every audio service decoded at once, all the time: Dynamic Label, slides and audio format -
+	// their audio (level) only while the window is open
 	StationsMonitor *stations_monitor;
-	bool stations_running;	// the monitor is fed by the ensemble player
 	QPushButton *btn_stations;
 	QAction *action_stations;
 	EDIScopeQtStationsWindow *stations_window;
 	void OnStationsToggled(bool checked);
-	void StartStations();
-	void StopStations();
-	// the window's stations, as the services table lists them (if it is open)
+	// the stations, as the services table lists them
 	void UpdateStations();
 
 	// saving of every image received (slides, SPI and RadioDNS logos), as set in the settings

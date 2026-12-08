@@ -64,15 +64,18 @@ struct STATION_CONFIG {
 
 // --- StationsMonitor -----------------------------------------------------------------
 // decodes several audio services at once, independently of the one selected (which alone is
-// played): their audio (for its level only), Dynamic Label and slideshow. Fed every sub-channel by
-// the ensemble player (see SubchannelMonitor) - the data is only queued there, and decoded on this
-// monitor's own thread, so the decoding of the selected service is never held up by it
+// played): their Dynamic Label, slideshow and audio format all the time - and, on demand (the
+// Stations window open), their audio too, for its level only: by far the most expensive part, a
+// DAB+ service's PAD and format being available without decoding its audio. Fed every sub-channel
+// by the ensemble player (see SubchannelMonitor) - the data is only queued there, and decoded on
+// this monitor's own thread, so the decoding of the selected service is never held up by it
 class StationsMonitor : public SubchannelMonitor {
 private:
 	class Station : SubchannelSinkObserver, PADDecoderObserver {
 	private:
 		AUDIO_SERVICE audio_service;
 		bool loose;
+		bool decode_audio;
 		int sls_app_type;
 		std::unique_ptr<SubchannelSink> dec;
 		std::unique_ptr<PADDecoder> pad_decoder;
@@ -90,10 +93,12 @@ private:
 		void PADChangeDynamicLabel(const DL_STATE& dl) override;
 		void PADChangeSlide(const MOT_FILE& slide) override;
 	public:
-		Station(const AUDIO_SERVICE& audio_service, bool loose);
+		Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio);
 
 		const AUDIO_SERVICE& GetAudioService() const {return audio_service;}
 		void SetSLSAppType(int sls_app_type);
+		// the label and slide decoding goes on undisturbed (an MP2 service's audio is always decoded)
+		void SetDecodeAudio(bool decode_audio);
 		// starts decoding from scratch (a new source): no format, label or slide any more
 		void Reset();
 		void Feed(const uint8_t *data, size_t len) {if(dec) dec->Feed(data, len);}
@@ -102,6 +107,7 @@ private:
 	};
 
 	bool loose;
+	bool decode_audio;
 
 	// the stations, by sub-channel - also locked while one is decoding
 	std::mutex stations_mutex;
@@ -131,6 +137,8 @@ public:
 	void SetStations(const std::vector<STATION_CONFIG>& configs);
 	// drops the queued data and every station's decoding state (UI thread; a new source)
 	void Reset();
+	// the stations' audio decoded (for its level) or not - off at first (UI thread)
+	void SetDecodeAudio(bool decode_audio);
 	// false: not a station; state's dl/slide are only replaced when their serial changed
 	bool GetState(int subchid, STATION_STATE& state);
 	// the last slide of a station - false if none yet

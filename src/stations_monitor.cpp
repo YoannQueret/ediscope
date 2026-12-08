@@ -31,23 +31,27 @@ static const double SILENCE_DBFS = -60.0;
 
 
 // --- StationsMonitor::Station -----------------------------------------------------------------
-StationsMonitor::Station::Station(const AUDIO_SERVICE& audio_service, bool loose) :
-		audio_service(audio_service), loose(loose), sls_app_type(-1), channels(1) {
+StationsMonitor::Station::Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio) :
+		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1) {
 	Reset();
 }
 
-void StationsMonitor::Station::Reset() {
+static SubchannelSink* CreateDecoder(const AUDIO_SERVICE& audio_service, SubchannelSinkObserver *observer, bool decode_audio) {
 	// created on the UI thread, like the selected service's decoder (see EnsemblePlayer): mpg123's
 	// initialisation is not thread safe with older versions
-	dec.reset();
 	try {
 		if(audio_service.dab_plus)
-			dec.reset(new SuperframeFilter(this, true));
-		else
-			dec.reset(new MP2Decoder(this));
+			return new SuperframeFilter(observer, decode_audio);
+		return new MP2Decoder(observer);	// its PAD only comes with the decoded frames
 	} catch(const std::exception& e) {
 		fprintf(stderr, "StationsMonitor: sub-channel %d not decoded: %s\n", audio_service.subchid, e.what());
+		return nullptr;
 	}
+}
+
+void StationsMonitor::Station::Reset() {
+	dec.reset();
+	dec.reset(CreateDecoder(audio_service, this, decode_audio));
 	pad_decoder.reset(new PADDecoder(this, loose));
 	pad_decoder->SetMOTAppType(sls_app_type);
 
@@ -59,6 +63,20 @@ void StationsMonitor::Station::Reset() {
 	// the label and slide are gone: a new serial, so that the window clears them
 	state.dl_serial = dl_serial + 1;
 	state.slide_serial = slide_serial + 1;
+}
+
+void StationsMonitor::Station::SetDecodeAudio(bool decode_audio) {
+	if(this->decode_audio == decode_audio)
+		return;
+	this->decode_audio = decode_audio;
+	if(!audio_service.dab_plus)
+		return;
+
+	// a new superframe decoder (synced again within a superframe), the same PAD decoder: a slide
+	// being received is not lost
+	dec.reset();
+	dec.reset(CreateDecoder(audio_service, this, decode_audio));
+	peaks_dbfs.clear();
 }
 
 void StationsMonitor::Station::SetSLSAppType(int sls_app_type) {
@@ -141,7 +159,7 @@ bool StationsMonitor::Station::GetSlide(MOT_FILE& slide) const {
 
 
 // --- StationsMonitor -----------------------------------------------------------------
-StationsMonitor::StationsMonitor(bool loose) : loose(loose), queue_bytes(0), queue_overflow(false), running(false) {
+StationsMonitor::StationsMonitor(bool loose) : loose(loose), decode_audio(false), queue_bytes(0), queue_overflow(false), running(false) {
 }
 
 StationsMonitor::~StationsMonitor() {
@@ -183,7 +201,7 @@ void StationsMonitor::SetStations(const std::vector<STATION_CONFIG>& configs) {
 			if(it != stations.end() && it->second->GetAudioService() == audio_service)
 				new_stations[audio_service.subchid] = std::move(it->second);
 			else
-				new_stations[audio_service.subchid].reset(new Station(audio_service, loose));
+				new_stations[audio_service.subchid].reset(new Station(audio_service, loose, decode_audio));
 			// may only be signalled later on (FIG 0/13): applied to a station kept as well
 			new_stations[audio_service.subchid]->SetSLSAppType(config.sls_app_type);
 			subchids.insert(audio_service.subchid);
@@ -204,6 +222,13 @@ void StationsMonitor::Reset() {
 	std::lock_guard<std::mutex> lock(stations_mutex);
 	for(std::pair<const int, std::unique_ptr<Station>>& station : stations)
 		station.second->Reset();
+}
+
+void StationsMonitor::SetDecodeAudio(bool decode_audio) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	this->decode_audio = decode_audio;
+	for(std::pair<const int, std::unique_ptr<Station>>& station : stations)
+		station.second->SetDecodeAudio(decode_audio);
 }
 
 bool StationsMonitor::GetState(int subchid, STATION_STATE& state) {

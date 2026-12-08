@@ -256,7 +256,8 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 	pad_decoder = new PADDecoder(this, options.loose);
 	mnsc_decoder = new MNSCDecoder(this);
 	stations_monitor = new StationsMonitor(options.loose);
-	stations_running = false;
+	stations_monitor->Start();
+	ensemble_player->SetSubchannelMonitor(stations_monitor);
 
 	image_archive.SetSettings(EDIScopeQtImageArchive::Load(this->options.recordings_path));
 
@@ -511,7 +512,7 @@ QWidget* EDIScopeQt::InitToolBar() {
 
 	btn_stations = new QPushButton("Stations", toolbar);
 	btn_stations->setCheckable(true);
-	btn_stations->setToolTip("Every audio service at once: audio format, level, Dynamic Label and slide - decoded while the window is open");
+	btn_stations->setToolTip("Every audio service at once: audio format, level, Dynamic Label and slide");
 	connect(btn_stations, &QPushButton::toggled, this, &EDIScopeQt::OnStationsToggled);
 	connect(btn_stations, &QPushButton::toggled, action_stations, &QAction::setChecked);
 	connect(action_stations, &QAction::triggered, btn_stations, &QPushButton::setChecked);
@@ -1140,7 +1141,7 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 		// the Stations window has decoded this service's slides all along: its last one is shown
 		// right away (as if just received), rather than only once the next one is received in full
 		MOT_FILE slide;
-		if(audio_service_changed && stations_running && stations_monitor->GetSlide(service.audio_service.subchid, slide)) {
+		if(audio_service_changed && stations_monitor->GetSlide(service.audio_service.subchid, slide)) {
 			slideshow->UpdateSlide(slide);
 			if(!ensemble.IsNone())
 				image_archive.SaveSlide(ensemble.eid, (uint32_t) service.sid, slide);
@@ -1335,8 +1336,7 @@ void EDIScopeQt::EnsureEnsemblePlayer(const std::string& format) {
 	if(options.source_format == format)
 		return;
 
-	if(stations_running)
-		ensemble_player->SetSubchannelMonitor(nullptr);
+	ensemble_player->SetSubchannelMonitor(nullptr);
 	delete ensemble_player;
 
 	options.source_format = format;
@@ -1345,8 +1345,7 @@ void EDIScopeQt::EnsureEnsemblePlayer(const std::string& format) {
 	else
 		ensemble_player = new EDIPlayer(audio_output_type, options.disable_int_catch_up, this);
 
-	if(stations_running)
-		ensemble_player->SetSubchannelMonitor(stations_monitor);
+	ensemble_player->SetSubchannelMonitor(stations_monitor);
 
 	// preserve mute/volume across the swap
 	slider_volume->setEnabled(ensemble_player->HasAudioVolumeControl());
@@ -2427,42 +2426,19 @@ void EDIScopeQt::ArchiveRDNSLogos(int eid, int sid, const RDNS_RESULT& result) {
 
 // --- Stations window -----------------------------------------------------------------
 void EDIScopeQt::OnStationsToggled(bool checked) {
+	// the label, slides and format are decoded all the time - the audio (levels) only while the
+	// window is open, being by far the most expensive part
+	stations_monitor->SetDecodeAudio(checked);
 	if(!checked) {
 		stations_window->hide();
-		StopStations();
 		return;
 	}
 	stations_window->AlignToParent();
-	StartStations();
 	stations_window->show();
 	stations_window->raise();
 }
 
-void EDIScopeQt::StartStations() {
-	if(stations_running)
-		return;
-	stations_running = true;
-	UpdateStations();
-	LISTED_SERVICE selected;
-	stations_window->SetSelected(GetSelectedService(selected) && selected.IsPrimary() ? selected.sid : LISTED_SERVICE::sid_none);
-	stations_monitor->Start();
-	ensemble_player->SetSubchannelMonitor(stations_monitor);
-}
-
-void EDIScopeQt::StopStations() {
-	if(!stations_running)
-		return;
-	stations_running = false;
-	ensemble_player->SetSubchannelMonitor(nullptr);
-	stations_monitor->Stop();
-	// opened again later, it starts from scratch: what it showed would be outdated by then
-	stations_window->Clear();
-}
-
 void EDIScopeQt::UpdateStations() {
-	if(!stations_running)
-		return;
-
 	// the audio services (primary components), in the order the services table shows them
 	std::vector<EDIScopeQtStationsWindow::STATION_INFO> stations;
 	for(int row = 0; row < services_proxy->rowCount(); row++) {

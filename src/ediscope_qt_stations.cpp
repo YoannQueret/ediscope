@@ -470,7 +470,7 @@ void EDIScopeQtStationsWindow::SetStations(const std::vector<STATION_INFO>& stat
 	tiles = new_tiles;
 	monitor->SetStations(configs);
 
-	summary_label->setText(QString("%1 station%2, decoded while this window is open - click a station to play it, click it again to stop.")
+	summary_label->setText(QString("%1 station%2 - click a station to play it, click it again to stop. The audio levels are only measured while this window is open.")
 			.arg(tiles.size()).arg(tiles.size() == 1 ? "" : "s"));
 	empty_label->setVisible(tiles.empty());
 	scroll_area->setVisible(!tiles.empty());

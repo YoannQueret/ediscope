@@ -105,8 +105,9 @@ signals:
 
 // --- EDIScopeQtStationsWindow -----------------------------------------------------------------
 // floating window showing every audio service of the ensemble at once (primary components only),
-// decoded while the window is open (see StationsMonitor): a click on one plays it, on the one
-// playing stops it - the same selection as the main window's services table
+// as decoded by the StationsMonitor - all the time, but for their audio level: only while the
+// window is open. A click on one plays it, on the one playing stops it - the same selection as
+// the main window's services table
 class EDIScopeQtStationsWindow : public QWidget {
 	Q_OBJECT
 public:
