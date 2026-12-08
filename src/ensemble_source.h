@@ -62,6 +62,14 @@ typedef std::vector<SYNC_MAGIC> sync_magics_t;
 
 
 // --- EnsembleSourceObserver -----------------------------------------------------------------
+// state of a connected source (EDITCPSource) - the others (files, stdin, UDP) never report one
+enum class SourceConnectionState {
+	CONNECTING,		// a (re)connect attempt is in progress, or about to start
+	HOST_UNRESOLVED,	// the host name can't be resolved - retried every few seconds
+	CONNECT_FAILED,	// resolved, but the connection was refused or the host is unreachable - retried too
+	CONNECTED
+};
+
 class EnsembleSourceObserver {
 public:
 	virtual ~EnsembleSourceObserver() {}
@@ -71,6 +79,9 @@ public:
 	virtual void EnsembleDoRegularWork() {}
 	// the input was interrupted and is being reconnected: the next frame follows a discontinuity
 	virtual void EnsembleInputInterrupted() {}
+	// detail: why - the system's error message for HOST_UNRESOLVED and CONNECT_FAILED, empty or
+	// the reason of a reconnect for CONNECTING
+	virtual void EnsembleConnectionState(SourceConnectionState /*state*/, const std::string& /*detail*/) {}
 };
 
 
@@ -136,6 +147,8 @@ public:
 
 	static const std::string FORMAT_ETI;
 	static const std::string FORMAT_EDI;
+	// delay between two (re)connect attempts of a reconnectable source
+	static const int RECONNECT_DELAY_S = 5;
 };
 
 #endif /* ENSEMBLE_SOURCE_H_ */

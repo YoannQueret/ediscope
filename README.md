@@ -426,37 +426,22 @@ counted as CRC errors. The window is fed from the moment a source is
 started, whether it is open or not; "Reset" clears it.
 
 
-### Hotkeys
-
-Hotkey           | Meaning
------------------|--------------------------------------------------------------
-`m`              | Enable/disable audio mute
-`r`              | Start recording the current service / stop the recording
-`Ctrl` + `c`     | Copy the Dynamic Label text to the clipboard
-`-`              | Switch to previous service
-`+`              | Switch to next service
-`1`..`0`         | Switch to 1st..10th service
-`Alt` + `1`..`0` | Switch to 11th..20th service
-
-The hotkeys don't apply while typing in the source box.
-
-
 ### Recording
 
 The "Record" menu starts a recording:
 
-* **Record current service** (`r`) - the current service's audio, as
+* **Record current service** - the current service's audio, as
   broadcast;
 * **Record ensemble as EDI (.edi)** - every EDI AF packet as received
   (EDI sources only);
 * **Record ensemble as ETI (.eti)** - every frame as ETI-NI: converted
   from EDI, or as received from an ETI source. EDIScope can play it back.
 
-One recording runs at a time. It is stopped from the "Record" menu, with
-`r`, or with the "Stop recording" button of the toolbar; a summary of
-the recording (file, type, duration, size) is then shown. While the
-current service is being recorded, the service can't be changed; while
-any recording is in progress, EDIScope can't be closed.
+One recording runs at a time. It is stopped from the "Record" menu or with
+the "Stop recording" button of the toolbar; a summary of the recording
+(file, type, duration, size) is then shown. While the current service is
+being recorded, the service can't be changed; while any recording is in
+progress, EDIScope can't be closed.
 
 Recordings are stored in the folder chosen in Settings (`/tmp` by
 default). The filename of a recording

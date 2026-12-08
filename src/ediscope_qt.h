@@ -165,6 +165,13 @@ private:
 	// mistyped or unreachable one never ends up in there
 	std::string history_pending_uri;
 	std::atomic<bool> first_frame_received;
+	// a live EDI source: "waiting for timestamp synchronisation" is shown with its first frame only
+	bool sync_wait_pending;
+	// reported by a connected source (EDITCPSource) only - see EnsembleConnectionState
+	bool connection_state_known;
+	bool connection_established;	// at least once: a failure after that is retried, not given up
+	SourceConnectionState connection_state;
+	QString connection_detail;
 	QString source_uri;
 	std::string source_label;	// ensemble label of the current network source (see UpdateNetworkLabel)
 
@@ -422,6 +429,7 @@ private:
 	void EnsembleUpdateProgress(const ENSEMBLE_PROGRESS& progress) override;
 	void EnsembleDoRegularWork() override;
 	void EnsembleInputInterrupted() override {fig_analyzer.Discontinuity();}
+	void EnsembleConnectionState(SourceConnectionState state, const std::string& detail) override;
 
 	// EnsemblePlayerObserver (player threads)
 	void EnsembleChangeFormat(const AUDIO_SERVICE_FORMAT& format) override;

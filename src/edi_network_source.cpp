@@ -19,15 +19,19 @@
 #include "edi_network_source.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 
@@ -37,7 +41,76 @@ EDITCPSource::EDITCPSource(std::string host, int port, EnsembleSourceObserver *o
 		host(host), port(port) {
 }
 
+// a host that ignores the connection request (packets dropped, e.g. by a firewall) is given up on
+// after this long, instead of the system's own timeout (~21 s on Windows, ~2 min on Linux) - an
+// EDI server that is reachable answers within milliseconds
+static const int CONNECT_TIMEOUT_MS = 5000;
+static const int CONNECT_POLL_MS = 100;	// how quickly a disconnect request interrupts the attempt
+
+static std::string ConnectTimeoutString() {
+	return "no answer within " + std::to_string(CONNECT_TIMEOUT_MS / 1000) + " s";
+}
+
 #ifdef _WIN32
+// the system's message for a Winsock error code (in English if available), without its trailing
+// line break
+static std::string WinsockErrorString(int error_code) {
+	char buffer[256] = "";
+	DWORD flags = FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS;
+	DWORD len = FormatMessageA(flags, nullptr, (DWORD) error_code, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+			buffer, sizeof(buffer), nullptr);
+	if(!len)
+		len = FormatMessageA(flags, nullptr, (DWORD) error_code, 0, buffer, sizeof(buffer), nullptr);
+	while(len && (buffer[len - 1] == '\r' || buffer[len - 1] == '\n' || buffer[len - 1] == ' '))
+		buffer[--len] = '\0';
+	return len ? std::string(buffer) : "error " + std::to_string(error_code);
+}
+
+// connect(), given up after CONNECT_TIMEOUT_MS or as soon as do_exit is set (the user hitting
+// "disconnect" must not hang the UI, which waits for this thread): 0 once connected (the socket
+// back in blocking mode), else the error - WSAETIMEDOUT on timeout, WSAEINTR when interrupted
+static int ConnectInterruptible(SOCKET sock, const struct sockaddr *addr, int addr_len, const std::atomic<bool>& do_exit) {
+	u_long non_blocking = 1;
+	if(ioctlsocket(sock, FIONBIO, &non_blocking) == SOCKET_ERROR)
+		return WSAGetLastError();
+	if(connect(sock, addr, addr_len) == SOCKET_ERROR) {
+		int error_code = WSAGetLastError();
+		if(error_code != WSAEWOULDBLOCK)
+			return error_code;
+
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(CONNECT_TIMEOUT_MS);
+		while(true) {
+			if(do_exit)
+				return WSAEINTR;
+			if(std::chrono::steady_clock::now() >= deadline)
+				return WSAETIMEDOUT;
+			fd_set write_fds, except_fds;
+			FD_ZERO(&write_fds);
+			FD_ZERO(&except_fds);
+			FD_SET(sock, &write_fds);
+			FD_SET(sock, &except_fds);
+			struct timeval timeout = {0, CONNECT_POLL_MS * 1000};
+			int result = select(0, nullptr, &write_fds, &except_fds, &timeout);
+			if(result == SOCKET_ERROR)
+				return WSAGetLastError();
+			if(result == 0)
+				continue;
+			if(FD_ISSET(sock, &except_fds)) {
+				int so_error = 0;
+				int so_error_len = sizeof(so_error);
+				if(getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*) &so_error, &so_error_len) == SOCKET_ERROR)
+					return WSAGetLastError();
+				return so_error ? so_error : WSAECONNREFUSED;
+			}
+			break;	// writable: connected
+		}
+	}
+	u_long blocking = 0;
+	if(ioctlsocket(sock, FIONBIO, &blocking) == SOCKET_ERROR)
+		return WSAGetLastError();
+	return 0;
+}
+
 // Windows: the connected socket is handed over to EnsembleSource::ReadLoop as is (see input_socket)
 void EDITCPSource::Init() {
 	struct addrinfo hints;
@@ -45,60 +118,129 @@ void EDITCPSource::Init() {
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 
+	observer->EnsembleConnectionState(SourceConnectionState::CONNECTING, std::string());
+
 	struct addrinfo *res = nullptr;
 	int gai_result = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res);
 	if(gai_result) {
-		fprintf(stderr, "EDITCPSource: error resolving '%s': %s\n", host.c_str(), gai_strerrorA(gai_result));
+		std::string error = gai_strerrorA(gai_result);
+		fprintf(stderr, "EDITCPSource: error resolving '%s': %s\n", host.c_str(), error.c_str());
+		observer->EnsembleConnectionState(SourceConnectionState::HOST_UNRESOLVED, error);
 		return;
 	}
 
 	SOCKET sock = INVALID_SOCKET;
+	int error_code = 0;
 	for(struct addrinfo *rp = res; rp; rp = rp->ai_next) {
 		sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-		if(sock == INVALID_SOCKET)
+		if(sock == INVALID_SOCKET) {
+			error_code = WSAGetLastError();
 			continue;
-		if(connect(sock, rp->ai_addr, (int) rp->ai_addrlen) == 0)
+		}
+		error_code = ConnectInterruptible(sock, rp->ai_addr, (int) rp->ai_addrlen, do_exit);
+		if(error_code == 0)
 			break;
 		closesocket(sock);
 		sock = INVALID_SOCKET;
+		if(error_code == WSAEINTR)
+			break;
 	}
 	freeaddrinfo(res);
 
 	if(sock == INVALID_SOCKET) {
-		fprintf(stderr, "EDITCPSource: error connecting to '%s:%d' (%d)\n", host.c_str(), port, WSAGetLastError());
+		if(error_code == WSAEINTR)
+			return;	// disconnected meanwhile
+		std::string error = error_code == WSAETIMEDOUT ? ConnectTimeoutString() : WinsockErrorString(error_code);
+		fprintf(stderr, "EDITCPSource: error connecting to '%s:%d': %s\n", host.c_str(), port, error.c_str());
+		observer->EnsembleConnectionState(SourceConnectionState::CONNECT_FAILED, error);
 		return;
 	}
 
 	input_socket = sock;
+	observer->EnsembleConnectionState(SourceConnectionState::CONNECTED, std::string());
 }
 #else
+// connect(), given up after CONNECT_TIMEOUT_MS or as soon as do_exit is set (the user hitting
+// "disconnect" must not hang the UI, which waits for this thread): 0 once connected (the socket
+// back in its original mode), else the error - ETIMEDOUT on timeout, EINTR when interrupted
+static int ConnectInterruptible(int sock, const struct sockaddr *addr, socklen_t addr_len, const std::atomic<bool>& do_exit) {
+	int flags = fcntl(sock, F_GETFL);
+	if(flags == -1 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) == -1)
+		return errno;
+	if(connect(sock, addr, addr_len) == -1) {
+		if(errno != EINPROGRESS)
+			return errno;
+
+		auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(CONNECT_TIMEOUT_MS);
+		while(true) {
+			if(do_exit)
+				return EINTR;
+			if(std::chrono::steady_clock::now() >= deadline)
+				return ETIMEDOUT;
+			struct pollfd pfd = {sock, POLLOUT, 0};
+			int result = poll(&pfd, 1, CONNECT_POLL_MS);
+			if(result == -1) {
+				if(errno == EINTR)
+					continue;
+				return errno;
+			}
+			if(result == 0)
+				continue;
+			int so_error = 0;
+			socklen_t so_error_len = sizeof(so_error);
+			if(getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &so_error_len) == -1)
+				return errno;
+			if(so_error)
+				return so_error;
+			break;	// connected
+		}
+	}
+	if(fcntl(sock, F_SETFL, flags) == -1)
+		return errno;
+	return 0;
+}
+
 void EDITCPSource::Init() {
 	struct addrinfo hints;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 
+	observer->EnsembleConnectionState(SourceConnectionState::CONNECTING, std::string());
+
 	struct addrinfo *res = nullptr;
 	int gai_result = getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res);
 	if(gai_result) {
-		fprintf(stderr, "EDITCPSource: error resolving '%s': %s\n", host.c_str(), gai_strerror(gai_result));
+		std::string error = gai_result == EAI_SYSTEM ? strerror(errno) : gai_strerror(gai_result);
+		fprintf(stderr, "EDITCPSource: error resolving '%s': %s\n", host.c_str(), error.c_str());
+		observer->EnsembleConnectionState(SourceConnectionState::HOST_UNRESOLVED, error);
 		return;
 	}
 
 	int sock = -1;
+	int error_code = 0;
 	for(struct addrinfo *rp = res; rp; rp = rp->ai_next) {
 		sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-		if(sock == -1)
+		if(sock == -1) {
+			error_code = errno;
 			continue;
-		if(connect(sock, rp->ai_addr, rp->ai_addrlen) == 0)
+		}
+		error_code = ConnectInterruptible(sock, rp->ai_addr, rp->ai_addrlen, do_exit);
+		if(error_code == 0)
 			break;
 		close(sock);
 		sock = -1;
+		if(error_code == EINTR)
+			break;
 	}
 	freeaddrinfo(res);
 
 	if(sock == -1) {
-		fprintf(stderr, "EDITCPSource: error connecting to '%s:%d': %s\n", host.c_str(), port, strerror(errno));
+		if(error_code == EINTR)
+			return;	// disconnected meanwhile
+		std::string error = error_code == ETIMEDOUT ? ConnectTimeoutString() : strerror(error_code);
+		fprintf(stderr, "EDITCPSource: error connecting to '%s:%d': %s\n", host.c_str(), port, error.c_str());
+		observer->EnsembleConnectionState(SourceConnectionState::CONNECT_FAILED, error);
 		return;
 	}
 
@@ -106,7 +248,10 @@ void EDITCPSource::Init() {
 	if(!input_file) {
 		perror("EDITCPSource: error wrapping socket");
 		close(sock);
+		observer->EnsembleConnectionState(SourceConnectionState::CONNECT_FAILED, strerror(errno));
+		return;
 	}
+	observer->EnsembleConnectionState(SourceConnectionState::CONNECTED, std::string());
 }
 #endif
 

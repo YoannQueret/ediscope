@@ -214,6 +214,10 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 		last_frame_ms(0),
 		discarded_fibs(0),
 		first_frame_received(false),
+		sync_wait_pending(false),
+		connection_state_known(false),
+		connection_established(false),
+		connection_state(SourceConnectionState::CONNECTING),
 		rec_file(nullptr),
 		rec_duration_ms(0),
 		rec_prebuffer_filled_ms(0),
@@ -295,8 +299,12 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 		bool stdin_is_file = fstat(fileno(stdin), &stdin_stat) == 0 && S_ISREG(stdin_stat.st_mode);
 		ensemble_player->SetIgnoreTimestamps(!options.filename.empty() || stdin_is_file);
 		StartSource(source, QString::fromStdString(options.filename.empty() ? "stdin" : options.filename));
-		if(this->options.source_format == EnsembleSource::FORMAT_EDI)
-			ShowEnsembleWaitingMessage(!options.filename.empty() || stdin_is_file);
+		if(this->options.source_format == EnsembleSource::FORMAT_EDI) {
+			if(!options.filename.empty() || stdin_is_file)
+				ShowEnsembleWaitingMessage(true);
+			else
+				sync_wait_pending = true;	// a live pipe: with the first frame (see EnsembleProcessFrame)
+		}
 	}
 }
 
@@ -364,8 +372,6 @@ void EDIScopeQt::InitMenus() {
 
 	QMenu *menu_record = menuBar()->addMenu("&Record");
 	action_record_service = menu_record->addAction("Record current &service", this, &EDIScopeQt::StartServiceRecording);
-	action_record_service->setShortcut(QKeySequence(Qt::Key_R));
-	action_record_service->setShortcutContext(Qt::WidgetShortcut);	// R itself is handled in HandleKey (not while typing a URI)
 	action_record_service->setToolTip("The selected service's audio, as broadcast (untouched AAC/MP2 stream)");
 	action_record_edi = menu_record->addAction("Record ensemble as &EDI (.edi)", this, [this]() {StartEnsembleRecording(false);});
 	action_record_edi->setToolTip("Every EDI AF packet as received - all services, FIC and data (EDI sources only)");
@@ -1237,8 +1243,32 @@ void EDIScopeQt::UpdateEnsembleDisplay() {
 void EDIScopeQt::UpdateConnectionStatus() {
 	// shape and text tell the state apart, the colour only reinforces it
 	QString text;
-	if(!ensemble_source) {
+	QString tooltip;
+	bool failed = connection_state_known && (connection_state == SourceConnectionState::HOST_UNRESOLVED ||
+			connection_state == SourceConnectionState::CONNECT_FAILED);
+	if(!ensemble_source && !failed) {
 		text = ColoredText("○ Disconnected", EDIScopeQtTheme::text_muted);
+	} else if(connection_state_known && connection_state != SourceConnectionState::CONNECTED) {
+		// a connected source (EDI/TCP) that isn't connected (yet), or whose first connection failed
+		// (then disconnected: the failure stays in view until the next connect) - the other sources
+		// never report a state
+		switch(connection_state) {
+		case SourceConnectionState::HOST_UNRESOLVED:
+			text = ColoredText("✗ Host not found", EDIScopeQtTheme::error);
+			tooltip = "The host name can't be resolved: " + connection_detail;
+			break;
+		case SourceConnectionState::CONNECT_FAILED:
+			text = ColoredText("✗ Connection failed", EDIScopeQtTheme::error);
+			tooltip = "The connection failed: " + connection_detail;
+			break;
+		default:
+			text = ColoredText("◌ Connecting...", EDIScopeQtTheme::text_muted);
+			if(!connection_detail.isEmpty())
+				tooltip = connection_detail + ": reconnecting";
+			break;
+		}
+		if(failed && ensemble_source)
+			tooltip += QString("\nRetrying every %1 s.").arg(EnsembleSource::RECONNECT_DELAY_S);
 	} else {
 		int64_t last = last_frame_ms;
 		if(last != 0 && SteadyNowMs() - last < 2000)
@@ -1247,7 +1277,10 @@ void EDIScopeQt::UpdateConnectionStatus() {
 			text = ColoredText("▲ No data", EDIScopeQtTheme::warning);
 	}
 	status_connection->setText(text);
-	status_connection->setToolTip(source_uri.isEmpty() ? QString("No source") : "Source: " + source_uri);
+	if(source_uri.isEmpty())
+		status_connection->setToolTip(tooltip.isEmpty() ? QString("No source") : tooltip);
+	else
+		status_connection->setToolTip("Source: " + source_uri + (tooltip.isEmpty() ? QString() : "\n" + tooltip));
 
 	unsigned int fibs = discarded_fibs;
 	status_fib->setText(QString("FIB CRC errors: %1").arg(fibs));
@@ -1304,6 +1337,9 @@ void EDIScopeQt::StartSource(EnsembleSource *source, const QString& uri) {
 	last_frame_ms = 0;
 	discarded_fibs = 0;
 	first_frame_received = false;
+	connection_state_known = false;
+	connection_established = false;
+	connection_detail.clear();
 	// the FIG analysis only starts with its window - right away, if it is already open
 	if(fig_window->isVisible())
 		StartFIGAnalysis();
@@ -1328,6 +1364,9 @@ void EDIScopeQt::StopEnsembleSource() {
 	source_uri.clear();
 	source_label.clear();
 	history_pending_uri.clear();
+	sync_wait_pending = false;
+	connection_state_known = false;
+	connection_detail.clear();
 
 	// frames of the previous connection still waiting for their due time must not refill the FIC
 	// (nor play their audio) after the reset below, and reports already on their way to the UI
@@ -1580,7 +1619,7 @@ void EDIScopeQt::OnConnectToggled(bool checked) {
 	// take over from whatever was running before (e.g. the initial command line source)
 	StopEnsembleSource();
 	EnsureEnsemblePlayer(EnsembleSource::FORMAT_EDI);
-	ShowEnsembleWaitingMessage(false);
+	sync_wait_pending = true;	// with the first frame (see EnsembleProcessFrame)
 
 	ensemble_player->SetIgnoreTimestamps(false);
 	history_pending_uri = uri;	// see EnsembleProcessFrame
@@ -1801,7 +1840,7 @@ void EDIScopeQt::UpdateRecordingUI() {
 	// the toolbar button only stops a recording - shown while one is in progress
 	btn_record->setVisible(!idle);
 	if(!idle)
-		btn_record->setToolTip("Stop recording (R)\n" + recording_type + "\n" + QString::fromStdString(recording == REC_SERVICE ? rec_filename : mux_rec_filename));
+		btn_record->setToolTip("Stop recording\n" + recording_type + "\n" + QString::fromStdString(recording == REC_SERVICE ? rec_filename : mux_rec_filename));
 
 	if(recording == REC_ENSEMBLE)
 		UpdateEnsembleRecordingStatus();
@@ -2601,13 +2640,6 @@ bool EDIScopeQt::HandleKey(QKeyEvent *key_event) {
 		case Qt::Key_M:
 			btn_mute->toggle();
 			return true;
-		case Qt::Key_R:
-			// starts recording the current service, or stops whatever recording is in progress
-			if(recording != REC_NONE)
-				StopRecording();
-			else
-				StartServiceRecording();
-			return true;
 		case Qt::Key_Minus: {
 			int index = GetSelectedServiceIndex();
 			if(index != -1)
@@ -3071,15 +3103,43 @@ void EDIScopeQt::EnsembleProcessFrame(const uint8_t *data) {
 		}
 	}
 
-	// the source really works: a pending network URI can join the history now
+	// the source really works: a pending network URI can join the history now, and a live EDI
+	// source's frames now wait for their timestamp to come due before being decoded
 	if(!first_frame_received.exchange(true))
 		PostFromEngine([this]() {
 			if(!history_pending_uri.empty()) {
 				AddToNetworkHistory(history_pending_uri);
 				history_pending_uri.clear();
 			}
+			if(sync_wait_pending) {
+				sync_wait_pending = false;
+				if(ensemble.IsNone())
+					ShowEnsembleWaitingMessage(false);
+			}
 		});
 	ensemble_player->ProcessFrame(data);
+}
+
+void EDIScopeQt::EnsembleConnectionState(SourceConnectionState state, const std::string& detail) {
+	PostFromEngine([this, state, detail]() {
+		// a retry after a failure keeps showing that failure until it has its own outcome
+		bool failed = connection_state_known && (connection_state == SourceConnectionState::HOST_UNRESOLVED ||
+				connection_state == SourceConnectionState::CONNECT_FAILED);
+		if(failed && state == SourceConnectionState::CONNECTING && detail.empty())
+			return;
+		if(state == SourceConnectionState::CONNECTED)
+			connection_established = true;
+		bool failure = state == SourceConnectionState::HOST_UNRESOLVED || state == SourceConnectionState::CONNECT_FAILED;
+		if(failure && !connection_established) {
+			// the first connection failed - not retried (see EnsembleSource::Main): disconnect,
+			// keeping the failure in view until the next connect
+			btn_connect->setChecked(false);	// see OnConnectToggled
+		}
+		connection_state_known = true;
+		connection_state = state;
+		connection_detail = QString::fromStdString(detail);
+		UpdateConnectionStatus();
+	});
 }
 
 void EDIScopeQt::EnsembleUpdateProgress(const ENSEMBLE_PROGRESS& progress) {

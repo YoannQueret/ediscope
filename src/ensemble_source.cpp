@@ -157,8 +157,6 @@ bool EnsembleSource::UpdateTotalBytes() {
 	return true;
 }
 
-static const int RECONNECT_DELAY_S = 5;
-
 bool EnsembleSource::WaitBeforeReconnect() {
 	// slept in small slices so a do_exit request (the user hitting "disconnect", or the window
 	// closing) is picked up quickly instead of after a full RECONNECT_DELAY_S
@@ -171,6 +169,7 @@ bool EnsembleSource::WaitBeforeReconnect() {
 }
 
 int EnsembleSource::Main() {
+	bool connected_once = false;
 	while(true) {
 		Init();
 
@@ -184,7 +183,13 @@ int EnsembleSource::Main() {
 				if(!OpenFile())
 					return 1;
 			} else {
-				// network source: Init() already reported why the (re)connect attempt failed
+				// network source: Init() already reported why the (re)connect attempt failed - the
+				// first connection is not retried (most likely a wrong URI: the observer disconnects,
+				// see EDIScopeQt::EnsembleConnectionState), only a connection lost later on is
+				if(!connected_once) {
+					fprintf(stderr, "EnsembleSource: connect failed, giving up\n");
+					return 1;
+				}
 				fprintf(stderr, "EnsembleSource: connect failed, retrying in %ds...\n", RECONNECT_DELAY_S);
 				if(!WaitBeforeReconnect())
 					return 0;
@@ -192,6 +197,7 @@ int EnsembleSource::Main() {
 			}
 		}
 
+		connected_once = true;
 		PrintSource();
 		int result = ReadLoop();
 
@@ -209,6 +215,7 @@ int EnsembleSource::Main() {
 
 		fprintf(stderr, "EnsembleSource: connection lost, reconnecting in %ds...\n", RECONNECT_DELAY_S);
 		observer->EnsembleInputInterrupted();
+		observer->EnsembleConnectionState(SourceConnectionState::CONNECTING, "Connection lost");
 		if(!WaitBeforeReconnect())
 			return 0;
 	}
