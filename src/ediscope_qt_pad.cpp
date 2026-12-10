@@ -19,13 +19,17 @@
 #include "ediscope_qt_pad.h"
 #include "ediscope_qt_history_axis.h"
 #include "ediscope_qt_theme.h"
+#include "tools.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <vector>
 
+#include <QCursor>
+#include <QDateTime>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QHBoxLayout>
 #include <QPainter>
 #include <QPainterPath>
@@ -89,6 +93,21 @@ static const LAYER LAYERS[] = {
 	{"Other", &PAD_RATES::other, []() {return EDIScopeQtTheme::text_secondary;}, true},	// grey, hatched
 };
 
+// a reception marker: a Dynamic Label message a circle, a slide a square - in the colour of what
+// carries it (see LAYERS), outlined
+static void DrawMarker(QPainter& painter, const QPointF& center, bool slide, double size) {
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.setPen(QPen(EDIScopeQtTheme::text_strong, 1));
+	painter.setBrush(slide ? LAYERS[1].color() : LAYERS[0].color());
+	QRectF rect(center.x() - size / 2, center.y() - size / 2, size, size);
+	if(slide)
+		painter.drawRect(rect);
+	else
+		painter.drawEllipse(rect);
+	painter.setBrush(Qt::NoBrush);
+	painter.setRenderHint(QPainter::Antialiasing, false);
+}
+
 static void FillLayer(QPainter& painter, const QRectF& rect, const LAYER& layer) {
 	QColor c = layer.color();
 	if(!layer.hatched) {
@@ -103,8 +122,14 @@ static void FillLayer(QPainter& painter, const QRectF& rect, const LAYER& layer)
 
 
 // --- EDIScopeQtPADGraph -----------------------------------------------------------------
-EDIScopeQtPADGraph::EDIScopeQtPADGraph(QWidget *parent) : QWidget(parent), now_ms(0), now_known(false) {
-	setMinimumSize(700, 300);
+// the header above the graph: its top; then the lane of the reception markers, above the plot
+static const int HEADER_TOP = 8;
+static const int MARKER_LANE = 18;
+static const double MARKER_SIZE = 9;
+static const double MARKER_SIZE_HIGHLIGHTED = 13;
+
+EDIScopeQtPADGraph::EDIScopeQtPADGraph(QWidget *parent) : QWidget(parent), now_ms(0), now_known(false), header(nullptr), highlighted(-1) {
+	setMinimumSize(900, 460);
 }
 
 void EDIScopeQtPADGraph::SetData(const pad_history_t& history, int64_t now_ms, bool now_known, const PAD_RATES& now, const QString& empty_text) {
@@ -113,7 +138,49 @@ void EDIScopeQtPADGraph::SetData(const pad_history_t& history, int64_t now_ms, b
 	this->now_known = now_known;
 	this->now = now;
 	this->empty_text = empty_text;
+	PlaceHeader();	// its height may have changed (e.g. the theme's font)
 	update();
+}
+
+void EDIScopeQtPADGraph::SetHeader(QWidget *header) {
+	this->header = header;
+	header->setParent(this);
+	PlaceHeader();
+	header->show();
+}
+
+void EDIScopeQtPADGraph::SetMarkers(const std::vector<MARKER>& markers, int highlighted) {
+	this->markers = markers;
+	this->highlighted = highlighted;
+	update();
+}
+
+QRect EDIScopeQtPADGraph::PlotRect(int& live_width) const {
+	QFont mono = EDIScopeQtTheme::MonoFont();
+	QFontMetrics metrics(mono);
+	QFont big = mono;
+	big.setPointSizeF(mono.pointSizeF() * 2.2);
+	big.setBold(true);
+	QFontMetrics big_metrics(big);
+
+	live_width = std::max(big_metrics.horizontalAdvance("00.0 kBit/s"), metrics.horizontalAdvance("— Capacity  00.0")) + 24;
+	const int axis_width = metrics.horizontalAdvance("00.0 kBit/s") + 10;
+	const int top = header ? HEADER_TOP + header->sizeHint().height() + MARKER_LANE : metrics.height() + 12;
+	const int bottom = metrics.height() + 10, right = 12;
+	return QRect(live_width + axis_width, top, std::max(50, width() - live_width - axis_width - right), std::max(50, height() - top - bottom));
+}
+
+void EDIScopeQtPADGraph::PlaceHeader() {
+	if(!header)
+		return;
+	int live_width;
+	QRect plot = PlotRect(live_width);
+	header->setGeometry(plot.left(), HEADER_TOP, plot.width(), header->sizeHint().height());
+}
+
+void EDIScopeQtPADGraph::resizeEvent(QResizeEvent *event) {
+	PlaceHeader();
+	QWidget::resizeEvent(event);
 }
 
 void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
@@ -127,10 +194,14 @@ void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
 	big.setBold(true);
 	QFontMetrics big_metrics(big);
 
-	// --- the live value and the legend (with each layer's live value), left of the graph ---
-	const int live_width = std::max(big_metrics.horizontalAdvance("00.0 kBit/s"), metrics.horizontalAdvance("— Capacity  00.0")) + 24;
+	int live_width;
+	const QRect plot = PlotRect(live_width);
+
+	// --- the live value and the legend (with each layer's live value), left of the graph, over
+	// the whole height ---
 	const int line_height = metrics.height() + 4;
-	int y = height() / 2 - big_metrics.height() - 2 * line_height;
+	const int column_height = big_metrics.height() + 4 + line_height + 8 + 5 * line_height + 8 + 2 * line_height;
+	int y = (height() - column_height) / 2;
 	painter.setFont(big);
 	painter.setPen(now_known ? EDIScopeQtTheme::text_strong : EDIScopeQtTheme::text_muted);
 	painter.drawText(QRect(0, y, live_width, big_metrics.height()), Qt::AlignCenter, now_known ? Kbps(now.total) : QString("—"));
@@ -158,12 +229,34 @@ void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
 	}
 	painter.setPen(EDIScopeQtTheme::text_muted);
 	painter.drawText(QRect(legend_left, y, live_width - legend_left - 10, metrics.height()), Qt::AlignRight | Qt::AlignVCenter, "kBit/s");
+	y += line_height + 8;
+
+	// the reception markers
+	DrawMarker(painter, QPointF(legend_left + swatch / 2.0, y + metrics.height() / 2.0), false, MARKER_SIZE);
+	legend_row("New DLS", QString());
+	DrawMarker(painter, QPointF(legend_left + swatch / 2.0, y + metrics.height() / 2.0), true, MARKER_SIZE);
+	legend_row("Slide", QString());
 
 	// --- plot area ---
-	const int axis_width = metrics.horizontalAdvance("00.0 kBit/s") + 10;
-	const int top = metrics.height() + 12, bottom = metrics.height() + 10, right = 12;
-	QRect plot(live_width + axis_width, top, std::max(50, width() - live_width - axis_width - right), std::max(50, height() - top - bottom));
 	EDIScopeQtHistoryAxis axis(plot, EDIScopeQtHistoryAxis::FIVE_MINUTES);
+
+	// the reception markers, in their lane above the plot - the highlighted one last (on top), a
+	// line across the plot down from it
+	auto draw_markers = [&]() {
+		const double lane_y = plot.top() - MARKER_LANE / 2.0;
+		for(int pass = 0; pass < 2; pass++)
+			for(size_t i = 0; i < markers.size(); i++) {
+				bool is_highlighted = (int) i == highlighted;
+				if(is_highlighted != (pass == 1))
+					continue;
+				double mx = axis.XForAge(markers[i].age_ms);
+				if(is_highlighted) {
+					painter.setPen(QPen(EDIScopeQtTheme::text_strong, 1.5, Qt::DashLine));
+					painter.drawLine(QPointF(mx, lane_y), QPointF(mx, plot.bottom()));
+				}
+				DrawMarker(painter, QPointF(mx, lane_y), markers[i].slide, is_highlighted ? MARKER_SIZE_HIGHLIGHTED : MARKER_SIZE);
+			}
+	};
 
 	// --- data: every value shown ---
 	struct PERIOD {
@@ -183,6 +276,7 @@ void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
 	if(history.empty()) {
 		painter.setPen(EDIScopeQtTheme::text_muted);
 		painter.drawText(plot, Qt::AlignCenter, empty_text);
+		draw_markers();
 		return;
 	}
 
@@ -197,7 +291,7 @@ void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
 		painter.setPen(EDIScopeQtTheme::border);
 		painter.drawLine(QPointF(plot.left(), gy), QPointF(plot.right(), gy));
 		painter.setPen(EDIScopeQtTheme::text_muted);
-		painter.drawText(QRectF(live_width, gy - metrics.height() / 2.0, axis_width - 6, metrics.height()), Qt::AlignRight | Qt::AlignVCenter,
+		painter.drawText(QRectF(live_width, gy - metrics.height() / 2.0, plot.left() - live_width - 6, metrics.height()), Qt::AlignRight | Qt::AlignVCenter,
 				QString::number(v, 'f', step < 1 ? 1 : 0) + " kBit/s");
 	}
 
@@ -238,14 +332,71 @@ void EDIScopeQtPADGraph::paintEvent(QPaintEvent* /*event*/) {
 	painter.setPen(EDIScopeQtTheme::border);
 	painter.setBrush(Qt::NoBrush);
 	painter.drawRect(plot);
+
+	draw_markers();
 }
+
+
+// --- EDIScopeQtPADBlock -----------------------------------------------------------------
+EDIScopeQtPADBlock::EDIScopeQtPADBlock(QWidget *parent) : QWidget(parent) {
+	QVBoxLayout *layout = new QVBoxLayout(this);
+	layout->setContentsMargins(10, 6, 10, 8);
+	layout->setSpacing(4);
+	title = new QLabel(this);
+	EDIScopeQtTheme::SetRole(title, "caption");
+	layout->addWidget(title);
+	body = new QVBoxLayout();
+	body->setContentsMargins(0, 0, 0, 0);
+	body->setSpacing(2);
+	layout->addLayout(body, 1);
+}
+
+void EDIScopeQtPADBlock::paintEvent(QPaintEvent* /*event*/) {
+	// the theme's colours at paint time: follows a theme change
+	QPainter painter(this);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.setPen(EDIScopeQtTheme::border);
+	painter.setBrush(Qt::NoBrush);
+	painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4);
+}
+
+
+// the time of a reception and how long ago, as on the graph's time axis: "14:32:05 · -1:12"
+static QString ReceptionTime(int64_t received_ms, int64_t system_now_ms) {
+	int s = (int) std::max<int64_t>(0, (system_now_ms - received_ms) / 1000);
+	return QDateTime::fromMSecsSinceEpoch(received_ms).toString("HH:mm:ss")
+			+ QString(" · -%1:%2").arg(s / 60).arg(s % 60, 2, 10, QChar('0'));
+}
+
+static int64_t ToMs(const std::chrono::system_clock::time_point& time) {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+// a Dynamic Label message's text - empty: the display cleared (see PADDecoder)
+static QString DynamicLabelText(const DL_STATE& dl, QString& charset_name) {
+	charset_name.clear();
+	if(dl.charset == -1 || dl.raw.empty())
+		return QString();
+	std::string name;
+	std::string label = CharsetTools::ConvertTextToUTF8(&dl.raw[0], dl.raw.size(), dl.charset, false, &name);
+	if(name.empty())
+		return QString("(unsupported charset %1)").arg(dl.charset);
+	charset_name = QString::fromStdString(name);
+	return QString::fromStdString(label);
+}
+
+// the slide thumbnails (4:3, as a slide is 320x240 at most) at most this large - smaller if the
+// window is narrow, but never narrower than their time
+static const int THUMB_WIDTH = 80;
+static const int THUMB_HEIGHT = 60;
 
 
 // --- EDIScopeQtPADWindow -----------------------------------------------------------------
 EDIScopeQtPADWindow::EDIScopeQtPADWindow(QWidget *main_window, StationsMonitor *monitor) :
-		EDIScopeQtToolWindow(main_window), monitor(monitor), subchid(AUDIO_SERVICE::subchid_none), bitrate_kbps(0) {
+		EDIScopeQtToolWindow(main_window), monitor(monitor), subchid(AUDIO_SERVICE::subchid_none), bitrate_kbps(0),
+		hovered_kind(0), hovered_index(0) {
 	setWindowTitle("PAD");
-	resize(1150, 560);
+	resize(1250, 780);
 	QVBoxLayout *layout = new QVBoxLayout(this);
 
 	stats = new QLabel(this);
@@ -258,7 +409,8 @@ EDIScopeQtPADWindow::EDIScopeQtPADWindow(QWidget *main_window, StationsMonitor *
 			"(F-PAD included), and what it carries - Dynamic Label (DL Plus included), MOT (slideshow, with its data group length "
 			"indicators) and other (F-PAD, contents indicators, other applications); the rest up to the capacity is padding. Each "
 			"value is the average over about 1 s. For an MP2 service the room an encoder reserves can't be told apart from the "
-			"audio: only what is announced counts. The last 5 minutes, recorded for every service.", this);
+			"audio: only what is announced counts. The last 5 minutes, recorded for every service. Above the graph, the last Dynamic "
+			"Label messages and slides received, each with its marker on the graph (hover to highlight it).", this);
 	note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(note, "muted");
 	layout->addWidget(note);
@@ -280,6 +432,78 @@ EDIScopeQtPADWindow::EDIScopeQtPADWindow(QWidget *main_window, StationsMonitor *
 	graph = new EDIScopeQtPADGraph(this);
 	layout->addWidget(graph, 1);
 
+	// --- above the graph: the last Dynamic Label messages and slides ---
+	header = new QWidget();
+	QHBoxLayout *header_layout = new QHBoxLayout(header);
+	header_layout->setContentsMargins(0, 0, 0, 0);
+	header_layout->setSpacing(8);
+	QFont mono = EDIScopeQtTheme::MonoFont();
+
+	dl_block = new EDIScopeQtPADBlock(header);
+	for(size_t i = 0; i < StationsMonitor::DLS_KEPT; i++) {
+		DL_ROW& r = dl_rows[i];
+		r.row = new QWidget(dl_block);
+		QHBoxLayout *row_layout = new QHBoxLayout(r.row);
+		row_layout->setContentsMargins(0, 0, 0, 0);
+		row_layout->setSpacing(10);
+		r.time = new QLabel(r.row);
+		r.time->setFont(mono);
+		r.time->setFixedWidth(QFontMetrics(mono).horizontalAdvance("00:00:00 · -00:00") + 4);
+		EDIScopeQtTheme::SetRole(r.time, "muted");
+		row_layout->addWidget(r.time);
+		r.text = new QLabel(r.row);
+		r.text->setTextFormat(Qt::PlainText);
+		r.text->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);	// elided to the room left
+		row_layout->addWidget(r.text, 1);
+		r.row->installEventFilter(this);	// hovering highlights its marker on the graph
+		dl_block->Body()->addWidget(r.row);
+	}
+	dl_block->Body()->addStretch(1);
+	header_layout->addWidget(dl_block, 1);
+
+	slides_block = new EDIScopeQtPADBlock(header);
+	QHBoxLayout *cells_layout = new QHBoxLayout();
+	cells_layout->setContentsMargins(0, 2, 0, 0);
+	cells_layout->setSpacing(8);
+	for(size_t i = 0; i < StationsMonitor::SLIDES_KEPT; i++) {
+		SLIDE_CELL& c = slide_cells[i];
+		QVBoxLayout *cell_layout = new QVBoxLayout();
+		cell_layout->setContentsMargins(0, 0, 0, 0);
+		cell_layout->setSpacing(1);
+		c.image = new QLabel(slides_block);
+		c.image->setFixedSize(THUMB_WIDTH, THUMB_HEIGHT);	// see FitSlideCells
+		c.image->setAlignment(Qt::AlignCenter);
+		c.image->setContextMenuPolicy(Qt::CustomContextMenu);
+		c.image->installEventFilter(this);	// hovering shows the slide's popup, and highlights its marker
+		c.image->setMouseTracking(true);	// so the popup follows the pointer
+		connect(c.image, &QLabel::customContextMenuRequested, this, [this, i](const QPoint& pos) {
+			if(i < slides.size() && !slides[i].image.isNull()) {
+				popup->hide();
+				EDIScopeQtSlideshow::ShowSlideMenu(this, slides[i].file, slides[i].image, slide_cells[i].image->mapToGlobal(pos), true);
+			}
+		});
+		cell_layout->addWidget(c.image);
+		for(QLabel **label : {&c.time, &c.age}) {
+			*label = new QLabel(slides_block);
+			(*label)->setFont(mono);
+			(*label)->setAlignment(Qt::AlignCenter);
+			(*label)->setFixedWidth(THUMB_WIDTH);
+			EDIScopeQtTheme::SetRole(*label, "muted");
+			cell_layout->addWidget(*label);
+		}
+		cells_layout->addLayout(cell_layout);
+	}
+	slides_block->Body()->addLayout(cells_layout);
+	slides_block->Body()->addStretch(1);
+	slides_block->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+	header_layout->addWidget(slides_block);
+
+	graph->SetHeader(header);
+	header->installEventFilter(this);	// resized: the thumbnails fitted again
+	popup = new EDIScopeQtImagePopup(this);
+	popup->hide();
+	ClearReceptions("Dynamic Label", "Slideshow");
+
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
 	connect(buttons, &QDialogButtonBox::rejected, this, &EDIScopeQtToolWindow::Dismiss);
 	layout->addWidget(buttons);
@@ -297,13 +521,22 @@ void EDIScopeQtPADWindow::showEvent(QShowEvent *event) {
 
 void EDIScopeQtPADWindow::hideEvent(QHideEvent *event) {
 	refresh_timer.stop();
+	popup->hide();
+	hovered_kind = 0;
 	QWidget::hideEvent(event);
+}
+
+void EDIScopeQtPADWindow::resizeEvent(QResizeEvent *event) {
+	EDIScopeQtToolWindow::resizeEvent(event);
+	ElideDynamicLabels();
 }
 
 void EDIScopeQtPADWindow::SetService(int subchid, const QString& label, int bitrate_kbps) {
 	this->subchid = subchid;
 	this->label = label;
 	this->bitrate_kbps = bitrate_kbps;
+	popup->hide();
+	hovered_kind = 0;
 	setWindowTitle(subchid == AUDIO_SERVICE::subchid_none ? QString("PAD") : "PAD - " + label);
 	if(isVisible())
 		Refresh();
@@ -317,18 +550,21 @@ void EDIScopeQtPADWindow::Refresh() {
 
 	if(subchid == AUDIO_SERVICE::subchid_none) {
 		issues_box->hide();
+		ClearReceptions("Dynamic Label", "Slideshow");
 		stats->setText("No service selected.");
 		graph->SetData(history, now_ms, false, now, "No service selected - pick one in the services list.");
 		return;
 	}
 	if(!monitor->GetPADHistory(subchid, history, now_known, now)) {
 		issues_box->hide();
+		ClearReceptions("Dynamic Label", "Slideshow");
 		stats->setText("<b>" + label.toHtmlEscaped() + "</b>");
 		graph->SetData(history, now_ms, false, now, "No PAD recorded for this service.");
 		return;
 	}
 	graph->SetData(history, now_ms, now_known, now, "No PAD yet.");
 	ShowIssues(history, now_ms);
+	RefreshReceptions();
 
 	// averages over the last 1 and 5 minutes, the highest value over everything kept (5 minutes at most)
 	auto average = [&history, now_ms](int64_t span_ms, bool& found) {
@@ -406,4 +642,241 @@ void EDIScopeQtPADWindow::ShowIssues(const pad_history_t& history, int64_t now_m
 	issues_icon->setPixmap(EDIScopeQtToolIcon::Warning(size));
 	issues_icon->setFixedSize(size, size);
 	issues_box->show();
+}
+
+void EDIScopeQtPADWindow::ClearReceptions(const QString& dl_title, const QString& slides_title) {
+	dls.clear();
+	dl_texts.clear();
+	slides.clear();
+	popup->hide();
+	dl_block->SetTitle(dl_title);
+	slides_block->SetTitle(slides_title);
+	for(DL_ROW& r : dl_rows) {
+		r.time->clear();
+		r.text->clear();
+		r.row->setToolTip(QString());
+	}
+	for(SLIDE_CELL& c : slide_cells) {
+		c.image->clear();
+		c.time->clear();
+		c.age->clear();
+	}
+	graph->SetMarkers({}, -1);
+}
+
+void EDIScopeQtPADWindow::RefreshReceptions() {
+	const int64_t system_now_ms = QDateTime::currentMSecsSinceEpoch();
+
+	// --- the Dynamic Label messages, the latest at the top ---
+	std::vector<DL_RECEIVED> got_dls;
+	monitor->GetDynamicLabels(subchid, got_dls);
+	dls.assign(got_dls.rbegin(), got_dls.rend());
+	dl_texts.clear();
+	dl_block->SetTitle(dls.empty() ? QString("Dynamic Label - none received yet")
+			: QString("Dynamic Label - the last %1 messages").arg(StationsMonitor::DLS_KEPT));
+	for(size_t i = 0; i < StationsMonitor::DLS_KEPT; i++) {
+		DL_ROW& r = dl_rows[i];
+		if(i >= dls.size()) {
+			r.time->clear();
+			r.text->clear();
+			r.row->setToolTip(QString());
+			continue;
+		}
+		const DL_RECEIVED& d = dls[i];
+		QString charset_name;
+		QString text = DynamicLabelText(d.dl, charset_name);
+		dl_texts.push_back(text);
+		r.time->setText(ReceptionTime(ToMs(d.received), system_now_ms));
+		EDIScopeQtTheme::SetRole(r.text, text.isEmpty() ? "muted" : "");
+
+		// the tooltip: the whole text, its charset and DL Plus tags
+		QString tooltip = text.isEmpty() ? QString("<i>Display cleared</i>") : "<b>" + text.toHtmlEscaped() + "</b>";
+		tooltip += "<br>Received at " + QDateTime::fromMSecsSinceEpoch(ToMs(d.received)).toString("HH:mm:ss");
+		if(!charset_name.isEmpty())
+			tooltip += " &nbsp;·&nbsp; Charset: " + charset_name.toHtmlEscaped();
+		for(const DL_PLUS_OBJECT& object : d.dl.dl_plus_objects)
+			if(object.content_type != 0)	// DUMMY
+				tooltip += "<br>" + QString::fromStdString(DynamicLabelDecoder::ConvertDLPlusContentTypeToString(object.content_type)).toHtmlEscaped()
+						+ ": " + QString::fromStdString(object.text).toHtmlEscaped();
+		if(r.row->toolTip() != tooltip) {
+			r.row->setToolTip(tooltip);
+			r.time->setToolTip(tooltip);
+			r.text->setToolTip(tooltip);
+		}
+	}
+	ElideDynamicLabels();
+
+	// --- the slides, the latest on the left - each decoded once ---
+	std::vector<MOT_FILE> got_slides;
+	monitor->GetSlides(subchid, got_slides);
+	std::vector<SHOWN_SLIDE> new_slides;
+	bool changed = got_slides.size() != slides.size();
+	for(std::vector<MOT_FILE>::const_reverse_iterator it = got_slides.rbegin(); it != got_slides.rend(); it++) {
+		SHOWN_SLIDE shown;
+		for(const SHOWN_SLIDE& old : slides)
+			if(old.file.reception_end == it->reception_end && old.file.data == it->data) {
+				shown = old;
+				break;
+			}
+		if(shown.file.data.empty()) {
+			shown.file = *it;
+			if(EDIScopeQtSlideshow::DecodeSlide(*it, shown.image))
+				shown.info = EDIScopeQtSlideshow::SlideInfo(*it, shown.image);
+			else
+				shown.info = "Slide that can't be decoded";
+		}
+		size_t i = new_slides.size();
+		changed |= i >= slides.size() || slides[i].file.reception_end != shown.file.reception_end;
+		new_slides.push_back(shown);
+	}
+	slides = new_slides;
+	slides_block->SetTitle(slides.empty() ? QString("Slideshow - none received yet")
+			: QString("Slideshow - the last %1 slides received").arg(StationsMonitor::SLIDES_KEPT));
+	for(size_t i = 0; i < StationsMonitor::SLIDES_KEPT; i++) {
+		SLIDE_CELL& c = slide_cells[i];
+		if(i >= slides.size()) {
+			c.image->clear();
+			c.time->clear();
+			c.age->clear();
+			continue;
+		}
+		const SHOWN_SLIDE& shown = slides[i];
+		if(changed)
+			ShowThumbnail(i);
+		int64_t received_ms = ToMs(shown.file.reception_end);
+		if(received_ms) {
+			QString time = ReceptionTime(received_ms, system_now_ms);
+			c.time->setText(time.section(" · ", 0, 0));
+			c.age->setText(time.section(" · ", 1, 1));
+		} else {
+			c.time->setText("—");
+			c.age->clear();
+		}
+	}
+	// the slide under the pointer replaced: its popup too
+	if(changed && popup->isVisible() && hovered_kind == 2) {
+		if(hovered_index < slides.size())
+			popup->ShowAt(QCursor::pos(), slides[hovered_index].image, slides[hovered_index].info);
+		else
+			popup->hide();
+	}
+
+	UpdateMarkers(system_now_ms);
+}
+
+void EDIScopeQtPADWindow::ShowThumbnail(size_t index) {
+	QLabel *label = slide_cells[index].image;
+	if(slides[index].image.isNull())
+		label->setText("?");
+	else
+		label->setPixmap(QPixmap::fromImage(slides[index].image.scaled(label->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+}
+
+void EDIScopeQtPADWindow::FitSlideCells() {
+	const size_t count = StationsMonitor::SLIDES_KEPT;
+	const int spacing = 8, margins = 20, blocks_spacing = 8;
+	const int min_width = QFontMetrics(EDIScopeQtTheme::MonoFont()).horizontalAdvance("00:00:00") + 4;
+	int room = (header->width() - blocks_spacing) / 2 - margins - (int) (count - 1) * spacing;
+	int width = std::max(min_width, std::min(THUMB_WIDTH, room / (int) count));
+	int height = width * 3 / 4;
+	if(slide_cells[0].image->width() == width && slide_cells[0].image->height() == height)
+		return;
+
+	for(size_t i = 0; i < count; i++) {
+		SLIDE_CELL& c = slide_cells[i];
+		c.image->setFixedSize(width, height);
+		c.time->setFixedWidth(width);
+		c.age->setFixedWidth(width);
+		if(i < slides.size())
+			ShowThumbnail(i);
+	}
+	// the header's height follows
+	header->layout()->activate();
+	graph->PlaceHeader();
+	graph->update();
+}
+
+void EDIScopeQtPADWindow::ElideDynamicLabels() {
+	for(size_t i = 0; i < StationsMonitor::DLS_KEPT; i++) {
+		QLabel *label = dl_rows[i].text;
+		if(i >= dl_texts.size())
+			continue;
+		if(dl_texts[i].isEmpty())
+			label->setText("(display cleared)");
+		else
+			label->setText(label->fontMetrics().elidedText(dl_texts[i], Qt::ElideRight, std::max(10, label->width())));
+	}
+}
+
+void EDIScopeQtPADWindow::UpdateMarkers(int64_t system_now_ms) {
+	// a marker for each reception within the graph's time span
+	std::vector<EDIScopeQtPADGraph::MARKER> markers;
+	int highlighted = -1;
+	auto add = [&](int64_t received_ms, bool slide, bool hovered) {
+		int64_t age = system_now_ms - received_ms;
+		if(!received_ms || age < 0 || age > StationsMonitor::PAD_HISTORY_MS)
+			return;
+		if(hovered)
+			highlighted = (int) markers.size();
+		markers.push_back({age, slide});
+	};
+	for(size_t i = 0; i < dls.size(); i++)
+		add(ToMs(dls[i].received), false, hovered_kind == 1 && hovered_index == i);
+	for(size_t i = 0; i < slides.size(); i++)
+		add(ToMs(slides[i].file.reception_end), true, hovered_kind == 2 && hovered_index == i);
+	graph->SetMarkers(markers, highlighted);
+}
+
+bool EDIScopeQtPADWindow::eventFilter(QObject *watched, QEvent *event) {
+	if(watched == header) {
+		if(event->type() == QEvent::Resize) {
+			FitSlideCells();
+			ElideDynamicLabels();
+		}
+		return EDIScopeQtToolWindow::eventFilter(watched, event);
+	}
+
+	auto hover = [&](int kind, size_t index) {
+		hovered_kind = kind;
+		hovered_index = index;
+		UpdateMarkers(QDateTime::currentMSecsSinceEpoch());
+	};
+
+	for(size_t i = 0; i < StationsMonitor::DLS_KEPT; i++) {
+		if(watched != dl_rows[i].row)
+			continue;
+		if(event->type() == QEvent::Enter)
+			hover(1, i);
+		else if((event->type() == QEvent::Leave || event->type() == QEvent::Hide) && hovered_kind == 1 && hovered_index == i)
+			hover(0, 0);
+		return EDIScopeQtToolWindow::eventFilter(watched, event);
+	}
+
+	for(size_t i = 0; i < StationsMonitor::SLIDES_KEPT; i++) {
+		if(watched != slide_cells[i].image)
+			continue;
+		switch(event->type()) {
+		case QEvent::Enter:
+			hover(2, i);
+			if(i < slides.size())
+				popup->ShowAt(QCursor::pos(), slides[i].image, slides[i].info);
+			break;
+		case QEvent::MouseMove:
+			if(popup->isVisible())
+				popup->FollowCursor(QCursor::pos());
+			break;
+		case QEvent::Leave:
+		case QEvent::Hide:
+			popup->hide();
+			if(hovered_kind == 2 && hovered_index == i)
+				hover(0, 0);
+			break;
+		case QEvent::ToolTip:
+			return true;	// the popup replaces the regular tooltip
+		default:
+			break;
+		}
+		break;
+	}
+	return EDIScopeQtToolWindow::eventFilter(watched, event);
 }

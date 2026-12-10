@@ -20,6 +20,7 @@
 #define STATIONS_MONITOR_H_
 
 #include <stdint.h>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -71,6 +72,15 @@ struct STATION_STATE {
 };
 
 
+// --- DL_RECEIVED -----------------------------------------------------------------
+// a Dynamic Label message as received: a new one each time its text changes (the same text sent
+// again, even with the toggle bit inverted, is the same message)
+struct DL_RECEIVED {
+	DL_STATE dl;	// its DL Plus tags as last received
+	std::chrono::system_clock::time_point received;	// when its text was first complete
+};
+
+
 // --- STATION_CONFIG -----------------------------------------------------------------
 struct STATION_CONFIG {
 	AUDIO_SERVICE audio_service;
@@ -115,7 +125,7 @@ private:
 		int channels;
 		std::vector<double> peaks_dbfs;	// since the previous TakeState
 		STATION_STATE state;
-		bool dl_received;
+		std::deque<DL_RECEIVED> dls;	// the last DLS_KEPT received, oldest first
 		std::deque<MOT_FILE> slides;	// the last SLIDES_KEPT received, oldest first
 		StationsMonitorObserver *followed_observer;	// told its PAD, if followed - else nullptr
 
@@ -162,6 +172,8 @@ private:
 		bool GetSlides(std::vector<MOT_FILE>& slides) const;
 		// the current Dynamic Label - false if none yet
 		bool GetDynamicLabel(DL_STATE& dl) const;
+		// the last Dynamic Label messages received, oldest first - false if none yet
+		bool GetDynamicLabels(std::vector<DL_RECEIVED>& dls) const;
 		// over the last frames (as many as recorded, up to that): false if none yet
 		bool GetPADRates(size_t frames, PAD_RATES& rates) const;
 		// the conformance faults over the last PAD_ISSUES_MS
@@ -218,6 +230,9 @@ public:
 	bool GetSlides(int subchid, std::vector<MOT_FILE>& slides);
 	// the current Dynamic Label of a station - false if none yet
 	bool GetDynamicLabel(int subchid, DL_STATE& dl);
+	// the last Dynamic Label messages of a station (the PAD window), oldest first - false if none yet
+	static const size_t DLS_KEPT = 5;
+	bool GetDynamicLabels(int subchid, std::vector<DL_RECEIVED>& dls);
 
 	// the PAD rates are taken over a whole number of DAB+ superframes (5 frames, 120 ms), as a
 	// superframe's AUs - and so their PAD - all come at once

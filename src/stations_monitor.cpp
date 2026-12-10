@@ -39,7 +39,7 @@ static int64_t SteadyNowMs() {
 
 // --- StationsMonitor::Station -----------------------------------------------------------------
 StationsMonitor::Station::Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio) :
-		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1), dl_received(false),
+		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1),
 		followed_observer(nullptr), pad_synced(false), frames_since_pad_sample(0), frames_since_pad_field(0) {
 	Reset();
 }
@@ -71,7 +71,7 @@ void StationsMonitor::Station::Reset() {
 	// the label and slide are gone: a new serial, so that the window clears them
 	state.dl_serial = dl_serial + 1;
 	state.slide_serial = slide_serial + 1;
-	dl_received = false;
+	dls.clear();
 	slides.clear();
 
 	pad_synced = false;
@@ -215,7 +215,15 @@ PAD_ISSUES StationsMonitor::Station::GetRecentPADIssues() const {
 void StationsMonitor::Station::PADChangeDynamicLabel(const DL_STATE& dl) {
 	state.dl = dl;
 	state.dl_serial++;
-	dl_received = true;
+	// the same text again (e.g. its DL Plus tags now complete, or sent again with the toggle bit
+	// inverted): the same message
+	if(!dls.empty() && dls.back().dl.raw == dl.raw && dls.back().dl.charset == dl.charset) {
+		dls.back().dl = dl;
+	} else {
+		dls.push_back({dl, std::chrono::system_clock::now()});
+		while(dls.size() > DLS_KEPT)
+			dls.pop_front();
+	}
 	if(followed_observer)
 		followed_observer->FollowedDynamicLabel(audio_service.subchid, dl);
 }
@@ -241,10 +249,15 @@ void StationsMonitor::Station::PADLengthError(size_t announced_xpad_len, size_t 
 }
 
 bool StationsMonitor::Station::GetDynamicLabel(DL_STATE& dl) const {
-	if(!dl_received)
+	if(dls.empty())
 		return false;
 	dl = state.dl;
 	return true;
+}
+
+bool StationsMonitor::Station::GetDynamicLabels(std::vector<DL_RECEIVED>& dls) const {
+	dls.assign(this->dls.begin(), this->dls.end());
+	return !dls.empty();
 }
 
 void StationsMonitor::Station::TakeState(STATION_STATE& state) {
@@ -378,6 +391,12 @@ bool StationsMonitor::GetDynamicLabel(int subchid, DL_STATE& dl) {
 	std::lock_guard<std::mutex> lock(stations_mutex);
 	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
 	return it != stations.end() && it->second->GetDynamicLabel(dl);
+}
+
+bool StationsMonitor::GetDynamicLabels(int subchid, std::vector<DL_RECEIVED>& dls) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
+	return it != stations.end() && it->second->GetDynamicLabels(dls);
 }
 
 bool StationsMonitor::GetSlides(int subchid, std::vector<MOT_FILE>& slides) {

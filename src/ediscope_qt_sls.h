@@ -81,9 +81,8 @@ private:
 
 	void RefreshHistory();
 	void ResetFileProgress();
-	void ShowContextMenu(const Slide& slide, const QPoint& global_pos, bool offer_view);
-	void SaveSlide(const Slide& slide);
-	void ViewSlide(const Slide& slide);
+	static void SaveSlide(QWidget *parent, const MOT_FILE& slide);
+	static void ViewSlide(QWidget *parent, const QImage& image);
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override;
 public:
@@ -97,6 +96,10 @@ public:
 
 	// what the popup shown on hover tells about a slide (resolution, size, format, name, reception)
 	static QString SlideInfo(const MOT_FILE& slide, const QImage& image);
+	// a slide's image (JPEG, PNG) - false if it can't be decoded
+	static bool DecodeSlide(const MOT_FILE& slide, QImage& image);
+	// a slide's context menu: save, copy and - offer_view - view at normal size
+	static void ShowSlideMenu(QWidget *parent, const MOT_FILE& slide, const QImage& image, const QPoint& global_pos, bool offer_view);
 };
 
 #endif /* EDISCOPE_QT_SLS_H_ */

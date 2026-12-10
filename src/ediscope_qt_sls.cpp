@@ -138,7 +138,7 @@ EDIScopeQtSlideshow::EDIScopeQtSlideshow(QWidget *parent) : QWidget(parent), wai
 	connect(image_label, &QLabel::customContextMenuRequested, this, [this](const QPoint& pos) {
 		popup->hide();
 		if(has_current)
-			ShowContextMenu(current, image_label->mapToGlobal(pos), false);
+			ShowSlideMenu(this, current.file, current.image, image_label->mapToGlobal(pos), false);
 	});
 	layout->addWidget(image_label, 0, 0);
 
@@ -155,7 +155,7 @@ EDIScopeQtSlideshow::EDIScopeQtSlideshow(QWidget *parent) : QWidget(parent), wai
 		connect(history_labels[i], &QLabel::customContextMenuRequested, this, [this, i](const QPoint& pos) {
 			if(i < history.size()) {
 				popup->hide();
-				ShowContextMenu(history[i], history_labels[i]->mapToGlobal(pos), true);
+				ShowSlideMenu(this, history[i].file, history[i].image, history_labels[i]->mapToGlobal(pos), true);
 			}
 		});
 		history_layout->addWidget(history_labels[i]);
@@ -197,7 +197,7 @@ void EDIScopeQtSlideshow::AwaitSlide() {
 	RefreshHistory();
 }
 
-void EDIScopeQtSlideshow::UpdateSlide(const MOT_FILE& slide) {
+bool EDIScopeQtSlideshow::DecodeSlide(const MOT_FILE& slide, QImage& image) {
 	const char *format = nullptr;
 	switch(slide.content_sub_type) {
 	case MOT_FILE::CONTENT_SUB_TYPE_JFIF:
@@ -207,9 +207,12 @@ void EDIScopeQtSlideshow::UpdateSlide(const MOT_FILE& slide) {
 		format = "PNG";
 		break;
 	}
+	return image.loadFromData(slide.data.data(), (int) slide.data.size(), format);
+}
 
+void EDIScopeQtSlideshow::UpdateSlide(const MOT_FILE& slide) {
 	QImage image;
-	if(!image.loadFromData(slide.data.data(), (int) slide.data.size(), format))
+	if(!DecodeSlide(slide, image))
 		return;
 
 	// push the slide currently on screen into the history strip, before replacing it - skip
@@ -323,25 +326,26 @@ bool EDIScopeQtSlideshow::eventFilter(QObject *watched, QEvent *event) {
 	return QWidget::eventFilter(watched, event);
 }
 
-void EDIScopeQtSlideshow::ShowContextMenu(const Slide& slide, const QPoint& global_pos, bool offer_view) {
+void EDIScopeQtSlideshow::ShowSlideMenu(QWidget *parent, const MOT_FILE& slide, const QImage& image, const QPoint& global_pos, bool offer_view) {
 	// captured by value, so the actions stay correct even if the slide on screen or the history
 	// itself changes while the menu is still open
-	Slide context_slide = slide;
+	MOT_FILE context_slide = slide;
+	QImage context_image = image;
 
-	QMenu menu(this);
-	menu.addAction("Save slide as...", this, [this, context_slide]() {SaveSlide(context_slide);});
-	menu.addAction("Copy", this, [context_slide]() {QApplication::clipboard()->setImage(context_slide.image);});
+	QMenu menu(parent);
+	menu.addAction("Save slide as...", parent, [parent, context_slide]() {SaveSlide(parent, context_slide);});
+	menu.addAction("Copy", parent, [context_image]() {QApplication::clipboard()->setImage(context_image);});
 	if(offer_view)
-		menu.addAction("View at normal size", this, [this, context_slide]() {ViewSlide(context_slide);});
+		menu.addAction("View at normal size", parent, [parent, context_image]() {ViewSlide(parent, context_image);});
 	menu.exec(global_pos);
 }
 
-void EDIScopeQtSlideshow::SaveSlide(const Slide& slide) {
-	if(slide.file.data.empty())
+void EDIScopeQtSlideshow::SaveSlide(QWidget *parent, const MOT_FILE& slide) {
+	if(slide.data.empty())
 		return;
 
 	QString extension;
-	switch(slide.file.content_sub_type) {
+	switch(slide.content_sub_type) {
 	case MOT_FILE::CONTENT_SUB_TYPE_JFIF:
 		extension = ".jpg";
 		break;
@@ -349,26 +353,26 @@ void EDIScopeQtSlideshow::SaveSlide(const Slide& slide) {
 		extension = ".png";
 		break;
 	}
-	QString suggested_name = !slide.file.content_name.empty() ? QString::fromStdString(slide.file.content_name) : "slide" + extension;
+	QString suggested_name = !slide.content_name.empty() ? QString::fromStdString(slide.content_name) : "slide" + extension;
 
-	QString filename = QFileDialog::getSaveFileName(this, "Save slide as...", suggested_name);
+	QString filename = QFileDialog::getSaveFileName(parent, "Save slide as...", suggested_name);
 	if(filename.isEmpty())
 		return;
 
 	// the exact, original file
 	QFile file(filename);
-	if(!file.open(QIODevice::WriteOnly) || file.write((const char*) slide.file.data.data(), (qint64) slide.file.data.size()) != (qint64) slide.file.data.size())
-		QMessageBox::critical(this, "EDIScope", "Could not save the slide:\n" + file.errorString());
+	if(!file.open(QIODevice::WriteOnly) || file.write((const char*) slide.data.data(), (qint64) slide.data.size()) != (qint64) slide.data.size())
+		QMessageBox::critical(parent, "EDIScope", "Could not save the slide:\n" + file.errorString());
 }
 
-void EDIScopeQtSlideshow::ViewSlide(const Slide& slide) {
-	QDialog dialog(this);
+void EDIScopeQtSlideshow::ViewSlide(QWidget *parent, const QImage& image) {
+	QDialog dialog(parent);
 	dialog.setWindowTitle("Slide");
 
 	QVBoxLayout *layout = new QVBoxLayout(&dialog);
-	QLabel *image = new QLabel(&dialog);
-	image->setPixmap(QPixmap::fromImage(slide.image));
-	layout->addWidget(image);
+	QLabel *label = new QLabel(&dialog);
+	label->setPixmap(QPixmap::fromImage(image));
+	layout->addWidget(label);
 
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
