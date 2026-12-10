@@ -80,13 +80,28 @@ struct STATION_CONFIG {
 };
 
 
+// --- StationsMonitorObserver -----------------------------------------------------------------
+// the PAD of the followed station (see StationsMonitor::SetFollowed), as decoded - called on the
+// monitor's thread, with its stations locked: to be handed over, not to call the monitor back
+class StationsMonitorObserver {
+public:
+	virtual ~StationsMonitorObserver() {}
+
+	virtual void FollowedDynamicLabel(int /*subchid*/, const DL_STATE& /*dl*/) {}
+	virtual void FollowedSlide(int /*subchid*/, const MOT_FILE& /*slide*/) {}
+	virtual void FollowedSlideProgress(int /*subchid*/, double /*fraction*/) {}
+	virtual void FollowedPADLengthError(int /*subchid*/, size_t /*announced_xpad_len*/, size_t /*xpad_len*/) {}
+};
+
+
 // --- StationsMonitor -----------------------------------------------------------------
 // decodes several audio services at once, independently of the one selected (which alone is
 // played): their Dynamic Label, slideshow and audio format all the time - and, on demand (the
 // Stations window open), their audio too, for its level only: by far the most expensive part, a
 // DAB+ service's PAD and format being available without decoding its audio. Fed every sub-channel
 // by the ensemble player (see SubchannelMonitor) - the data is only queued there, and decoded on
-// this monitor's own thread, so the decoding of the selected service is never held up by it
+// this monitor's own thread, so the decoding of the selected service is never held up by it. The
+// selected service's PAD comes from here too (see SetFollowed): decoded once, for every view
 class StationsMonitor : public SubchannelMonitor {
 private:
 	class Station : SubchannelSinkObserver, PADDecoderObserver {
@@ -100,6 +115,9 @@ private:
 		int channels;
 		std::vector<double> peaks_dbfs;	// since the previous TakeState
 		STATION_STATE state;
+		bool dl_received;
+		std::deque<MOT_FILE> slides;	// the last SLIDES_KEPT received, oldest first
+		StationsMonitorObserver *followed_observer;	// told its PAD, if followed - else nullptr
 
 		// the PAD of each frame (24 ms of the sub-channel) - recorded from the first PAD field on (a
 		// decoder synced), the latest last; and its rates every PAD_SHORT_FRAMES frames
@@ -126,18 +144,24 @@ private:
 		// PADDecoderObserver
 		void PADChangeDynamicLabel(const DL_STATE& dl) override;
 		void PADChangeSlide(const MOT_FILE& slide) override;
+		void PADFileProgress(const double fraction) override;
+		void PADLengthError(size_t announced_xpad_len, size_t xpad_len) override;
 	public:
 		Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio);
 
 		const AUDIO_SERVICE& GetAudioService() const {return audio_service;}
 		void SetSLSAppType(int sls_app_type);
+		void SetFollowedObserver(StationsMonitorObserver *observer) {followed_observer = observer;}
 		// the label and slide decoding goes on undisturbed (an MP2 service's audio is always decoded)
 		void SetDecodeAudio(bool decode_audio);
 		// starts decoding from scratch (a new source): no format, label or slide any more
 		void Reset();
 		void Feed(const uint8_t *data, size_t len);
 		void TakeState(STATION_STATE& state);
-		bool GetSlide(MOT_FILE& slide) const;
+		// the last slides received, oldest first - false if none yet
+		bool GetSlides(std::vector<MOT_FILE>& slides) const;
+		// the current Dynamic Label - false if none yet
+		bool GetDynamicLabel(DL_STATE& dl) const;
 		// over the last frames (as many as recorded, up to that): false if none yet
 		bool GetPADRates(size_t frames, PAD_RATES& rates) const;
 		// the conformance faults over the last PAD_ISSUES_MS
@@ -147,8 +171,13 @@ private:
 
 	bool loose;
 	bool decode_audio;
+	StationsMonitorObserver *observer;
 
-	// the stations, by sub-channel - also locked while one is decoding
+	// the stations: those of the Stations window, and the followed one (if not among them), by
+	// sub-channel - also locked while one is decoding
+	std::vector<STATION_CONFIG> station_configs;
+	STATION_CONFIG followed;
+	void ApplyStations();
 	std::mutex stations_mutex;
 	std::map<int, std::unique_ptr<Station>> stations;
 
@@ -164,7 +193,7 @@ private:
 
 	void Run();
 public:
-	StationsMonitor(bool loose);
+	StationsMonitor(bool loose, StationsMonitorObserver *observer = nullptr);
 	~StationsMonitor();
 
 	// the decoding thread - nothing is queued while it is stopped
@@ -174,14 +203,21 @@ public:
 	// the stations to decode (UI thread): a station kept keeps its decoding state, a new one starts
 	// from scratch
 	void SetStations(const std::vector<STATION_CONFIG>& configs);
+	// the station whose PAD the observer is told (UI thread): the selected service - decoded even
+	// if not among the stations (e.g. a secondary component); none: an AUDIO_SERVICE none
+	void SetFollowed(const STATION_CONFIG& config);
 	// drops the queued data and every station's decoding state (UI thread; a new source)
 	void Reset();
 	// the stations' audio decoded (for its level) or not - off at first (UI thread)
 	void SetDecodeAudio(bool decode_audio);
 	// false: not a station; state's dl/slide are only replaced when their serial changed
 	bool GetState(int subchid, STATION_STATE& state);
-	// the last slide of a station - false if none yet
-	bool GetSlide(int subchid, MOT_FILE& slide);
+	// the last slides of a station (the main window's slide and its history strip), oldest first -
+	// false if none yet
+	static const size_t SLIDES_KEPT = 5;
+	bool GetSlides(int subchid, std::vector<MOT_FILE>& slides);
+	// the current Dynamic Label of a station - false if none yet
+	bool GetDynamicLabel(int subchid, DL_STATE& dl);
 
 	// the PAD rates are taken over a whole number of DAB+ superframes (5 frames, 120 ms), as a
 	// superframe's AUs - and so their PAD - all come at once

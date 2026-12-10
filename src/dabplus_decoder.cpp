@@ -256,14 +256,31 @@ void SuperframeFilter::ProcessFormat() {
 	format.bitrate_kbps = sf_len / 120 * 8;
 	observer->FormatChange(format);
 
-	if(decode_audio) {
-		delete aac_dec;
+	if(decode_audio)
+		CreateAACDecoder();
+}
+
+void SuperframeFilter::CreateAACDecoder() {
+	delete aac_dec;
+	aac_dec = nullptr;
 #ifdef EDISCOPE_AAC_FAAD2
-		aac_dec = new AACDecoderFAAD2(observer, sf_format);
+	aac_dec = new AACDecoderFAAD2(observer, sf_format);
 #endif
 #ifdef EDISCOPE_AAC_FDKAAC
-		aac_dec = new AACDecoderFDKAAC(observer, sf_format);
+	aac_dec = new AACDecoderFDKAAC(observer, sf_format);
 #endif
+}
+
+void SuperframeFilter::SetDecodeAudio(bool decode_audio) {
+	if(this->decode_audio == decode_audio)
+		return;
+	this->decode_audio = decode_audio;
+
+	if(!decode_audio) {
+		delete aac_dec;
+		aac_dec = nullptr;
+	} else if(sf_format_set) {
+		CreateAACDecoder();	// from the next AU on (else: once the format is known)
 	}
 }
 

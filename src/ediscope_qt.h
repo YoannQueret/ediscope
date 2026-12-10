@@ -134,7 +134,7 @@ struct EDIScopeQtRecSample {
 // the main window. The engine (source, player, decoders) reports through the observer interfaces
 // below from its own threads; every report is handed over to the UI thread through Qt's event
 // queue (PostToUI) before touching any widget or UI-side state
-class EDIScopeQt : public QMainWindow, EnsembleSourceObserver, EnsemblePlayerObserver, FICDecoderObserver, PADDecoderObserver, UntouchedStreamConsumer, MOTDirectoryDecoderObserver, MNSCDecoderObserver {
+class EDIScopeQt : public QMainWindow, EnsembleSourceObserver, EnsemblePlayerObserver, FICDecoderObserver, StationsMonitorObserver, UntouchedStreamConsumer, MOTDirectoryDecoderObserver, MNSCDecoderObserver {
 	Q_OBJECT
 private:
 	EDIScopeQtOptions options;
@@ -151,7 +151,6 @@ private:
 	void EnsureEnsemblePlayer(const std::string& format);
 
 	FICDecoder *fic_decoder;
-	PADDecoder *pad_decoder;
 
 	// hands an engine report over to the UI thread. Reports still on their way when the source is
 	// stopped (StopEnsembleSource bumps engine_generation) are dropped there, so nothing from a
@@ -286,7 +285,10 @@ private:
 
 	// saving of every image received (slides, SPI and RadioDNS logos), as set in the settings
 	EDIScopeQtImageArchive image_archive;
-	std::atomic<int> slide_service_sid{LISTED_SERVICE::sid_none};	// SId of the service the slides come from
+	// the selected service's PAD comes from the stations monitor (see SetFollowed): its sub-channel
+	// and SId, as set on the UI thread - a label or slide of any other (still on its way) is dropped
+	int followed_subchid = AUDIO_SERVICE::subchid_none;
+	int followed_sid = LISTED_SERVICE::sid_none;
 	void ArchiveSPILogos();
 	void ArchiveRDNSLogos(int eid, int sid, const RDNS_RESULT& result);
 
@@ -505,7 +507,6 @@ private:
 			fig_analyzer.ProcessFIC(data, len, info.dlfc, info.fct, info.fp);
 	}
 	void EnsembleProcessMNSC(int fp, const uint8_t *mnsc) override {mnsc_decoder->Process(fp, mnsc);}
-	void EnsembleProcessPAD(const uint8_t *xpad_data, size_t xpad_len, bool exact_xpad_len, const uint8_t* fpad_data) override {pad_decoder->Process(xpad_data, xpad_len, exact_xpad_len, fpad_data);}
 
 	// UntouchedStreamConsumer (player thread)
 	void ProcessUntouchedStream(const uint8_t* data, size_t len, size_t duration_ms) override;
@@ -530,11 +531,11 @@ private:
 	void FICChangeUTCDateTime(const FIC_DAB_DT& utc_dt) override;
 	void FICDiscardedFIB() override;
 
-	// PADDecoderObserver (player thread)
-	void PADChangeDynamicLabel(const DL_STATE& dl) override;
-	void PADChangeSlide(const MOT_FILE& slide) override;
-	void PADFileProgress(const double fraction) override;
-	void PADLengthError(size_t announced_xpad_len, size_t xpad_len) override;
+	// StationsMonitorObserver (stations monitor thread)
+	void FollowedDynamicLabel(int subchid, const DL_STATE& dl) override;
+	void FollowedSlide(int subchid, const MOT_FILE& slide) override;
+	void FollowedSlideProgress(int subchid, double fraction) override;
+	void FollowedPADLengthError(int subchid, size_t announced_xpad_len, size_t xpad_len) override;
 
 	// MNSCDecoderObserver (player thread)
 	void MNSCTSCMessage(const MNSC_TSC& tsc) override;

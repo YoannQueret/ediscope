@@ -164,6 +164,7 @@ private:
 
 	bool CheckSync();
 	void ProcessFormat();
+	void CreateAACDecoder();
 	void ProcessUntouchedStream(const uint8_t *data, size_t len);
 	void CheckForPAD(const uint8_t *data, size_t len);
 public:
@@ -171,6 +172,9 @@ public:
 	~SuperframeFilter();
 
 	void Feed(const uint8_t *data, size_t len);
+	// the audio decoded or not from now on - the superframe sync kept, so that no AU (nor its PAD)
+	// is lost (not to be called concurrently with Feed)
+	void SetDecodeAudio(bool decode_audio);
 };
 
 

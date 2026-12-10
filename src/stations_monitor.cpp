@@ -39,8 +39,8 @@ static int64_t SteadyNowMs() {
 
 // --- StationsMonitor::Station -----------------------------------------------------------------
 StationsMonitor::Station::Station(const AUDIO_SERVICE& audio_service, bool loose, bool decode_audio) :
-		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1), pad_synced(false),
-		frames_since_pad_sample(0), frames_since_pad_field(0) {
+		audio_service(audio_service), loose(loose), decode_audio(decode_audio), sls_app_type(-1), channels(1), dl_received(false),
+		followed_observer(nullptr), pad_synced(false), frames_since_pad_sample(0), frames_since_pad_field(0) {
 	Reset();
 }
 
@@ -71,6 +71,8 @@ void StationsMonitor::Station::Reset() {
 	// the label and slide are gone: a new serial, so that the window clears them
 	state.dl_serial = dl_serial + 1;
 	state.slide_serial = slide_serial + 1;
+	dl_received = false;
+	slides.clear();
 
 	pad_synced = false;
 	frame_pad = PAD_USAGE();
@@ -87,19 +89,11 @@ void StationsMonitor::Station::SetDecodeAudio(bool decode_audio) {
 	if(!audio_service.dab_plus)
 		return;
 
-	// a new superframe decoder (synced again within a superframe), the same PAD decoder: a slide
-	// being received is not lost
-	dec.reset();
-	dec.reset(CreateDecoder(audio_service, this, decode_audio));
+	// the same superframe decoder, still in sync: no AU - nor its PAD, e.g. a slide being received
+	// - lost, the PAD measurement undisturbed
+	if(SuperframeFilter *filter = dynamic_cast<SuperframeFilter*>(dec.get()))
+		filter->SetDecodeAudio(decode_audio);
 	peaks_dbfs.clear();
-	// not recorded until synced again: those frames would count as without PAD - and the frames
-	// recorded so far dropped, as the superframes (each one's PAD all at once) are no longer
-	// aligned with them: a window over both could count one superframe too many
-	pad_synced = false;
-	frame_pad = PAD_USAGE();
-	pad_frames.clear();
-	frames_since_pad_sample = 0;
-	pad_decoder->ForgetPrevious();	// AUs lost meanwhile: not an X-PAD continued wrongly
 }
 
 void StationsMonitor::Station::SetSLSAppType(int sls_app_type) {
@@ -221,11 +215,36 @@ PAD_ISSUES StationsMonitor::Station::GetRecentPADIssues() const {
 void StationsMonitor::Station::PADChangeDynamicLabel(const DL_STATE& dl) {
 	state.dl = dl;
 	state.dl_serial++;
+	dl_received = true;
+	if(followed_observer)
+		followed_observer->FollowedDynamicLabel(audio_service.subchid, dl);
 }
 
 void StationsMonitor::Station::PADChangeSlide(const MOT_FILE& slide) {
 	state.slide = slide;
 	state.slide_serial++;
+	slides.push_back(slide);
+	while(slides.size() > SLIDES_KEPT)
+		slides.pop_front();
+	if(followed_observer)
+		followed_observer->FollowedSlide(audio_service.subchid, slide);
+}
+
+void StationsMonitor::Station::PADFileProgress(const double fraction) {
+	if(followed_observer)
+		followed_observer->FollowedSlideProgress(audio_service.subchid, fraction);
+}
+
+void StationsMonitor::Station::PADLengthError(size_t announced_xpad_len, size_t xpad_len) {
+	if(followed_observer)
+		followed_observer->FollowedPADLengthError(audio_service.subchid, announced_xpad_len, xpad_len);
+}
+
+bool StationsMonitor::Station::GetDynamicLabel(DL_STATE& dl) const {
+	if(!dl_received)
+		return false;
+	dl = state.dl;
+	return true;
 }
 
 void StationsMonitor::Station::TakeState(STATION_STATE& state) {
@@ -249,16 +268,15 @@ void StationsMonitor::Station::TakeState(STATION_STATE& state) {
 }
 
 
-bool StationsMonitor::Station::GetSlide(MOT_FILE& slide) const {
-	if(state.slide.data.empty())
-		return false;
-	slide = state.slide;
-	return true;
+bool StationsMonitor::Station::GetSlides(std::vector<MOT_FILE>& slides) const {
+	slides.assign(this->slides.begin(), this->slides.end());
+	return !slides.empty();
 }
 
 
 // --- StationsMonitor -----------------------------------------------------------------
-StationsMonitor::StationsMonitor(bool loose) : loose(loose), decode_audio(false), queue_bytes(0), queue_overflow(false), running(false) {
+StationsMonitor::StationsMonitor(bool loose, StationsMonitorObserver *observer) :
+		loose(loose), decode_audio(false), observer(observer), queue_bytes(0), queue_overflow(false), running(false) {
 }
 
 StationsMonitor::~StationsMonitor() {
@@ -287,6 +305,21 @@ void StationsMonitor::Stop() {
 }
 
 void StationsMonitor::SetStations(const std::vector<STATION_CONFIG>& configs) {
+	station_configs = configs;
+	ApplyStations();
+}
+
+void StationsMonitor::SetFollowed(const STATION_CONFIG& config) {
+	followed = config;
+	ApplyStations();
+}
+
+void StationsMonitor::ApplyStations() {
+	// the followed station last: one of the stations already, if on the same sub-channel
+	std::vector<STATION_CONFIG> configs = station_configs;
+	if(!followed.audio_service.IsNone())
+		configs.push_back(followed);
+
 	std::set<int> subchids;
 	{
 		std::lock_guard<std::mutex> lock(stations_mutex);
@@ -306,6 +339,8 @@ void StationsMonitor::SetStations(const std::vector<STATION_CONFIG>& configs) {
 			subchids.insert(audio_service.subchid);
 		}
 		stations = std::move(new_stations);
+		for(std::pair<const int, std::unique_ptr<Station>>& station : stations)
+			station.second->SetFollowedObserver(!followed.audio_service.IsNone() && station.first == followed.audio_service.subchid ? observer : nullptr);
 	}
 
 	std::lock_guard<std::mutex> lock(queue_mutex);
@@ -339,10 +374,16 @@ bool StationsMonitor::GetState(int subchid, STATION_STATE& state) {
 	return true;
 }
 
-bool StationsMonitor::GetSlide(int subchid, MOT_FILE& slide) {
+bool StationsMonitor::GetDynamicLabel(int subchid, DL_STATE& dl) {
 	std::lock_guard<std::mutex> lock(stations_mutex);
 	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
-	return it != stations.end() && it->second->GetSlide(slide);
+	return it != stations.end() && it->second->GetDynamicLabel(dl);
+}
+
+bool StationsMonitor::GetSlides(int subchid, std::vector<MOT_FILE>& slides) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
+	return it != stations.end() && it->second->GetSlides(slides);
 }
 
 bool StationsMonitor::GetPADRates(int subchid, PAD_RATES& rates) {

@@ -255,9 +255,9 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 		ensemble_player = new EDIPlayer(audio_output_type, options.disable_int_catch_up, this);
 
 	fic_decoder = new FICDecoder(this, options.disable_dyn_fic_msgs);
-	pad_decoder = new PADDecoder(this, options.loose);
 	mnsc_decoder = new MNSCDecoder(this);
-	stations_monitor = new StationsMonitor(options.loose);
+	// also decodes the selected service's PAD (see SetFollowed): this window is told it
+	stations_monitor = new StationsMonitor(options.loose, this);
 	stations_monitor->Start();
 	ensemble_player->SetSubchannelMonitor(stations_monitor);
 
@@ -346,7 +346,6 @@ EDIScopeQt::~EDIScopeQt() {
 	delete spi_demux;
 	delete spi_mot_decoder;
 
-	delete pad_decoder;
 	delete fic_decoder;
 	delete mnsc_decoder;
 
@@ -1166,9 +1165,6 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 		if(options.rec_prebuffer_size_s > 0)
 			ensemble_player->RemoveUntouchedStreamConsumer(this);
 		ensemble_player->SetAudioService(AUDIO_SERVICE());
-		slide_service_sid = LISTED_SERVICE::sid_none;
-
-		pad_decoder->Reset();
 
 		current_audio_format_subchid = AUDIO_SERVICE::subchid_none;
 		services_model->RefreshAll();
@@ -1199,23 +1195,37 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 
 		// start playback of new service
 		ensemble_player->SetAudioService(service.audio_service);
-		slide_service_sid = service.sid;	// set once playing it: a slide still on its way belongs to the previous one
 		if(options.rec_prebuffer_size_s > 0)
 			ensemble_player->AddUntouchedStreamConsumer(this);
 	}
 
+	// its PAD: decoded by the stations monitor, which has decoded every station's all along - also
+	// applies a slideshow signalled later on (FIG 0/13)
+	STATION_CONFIG followed;
+	followed.audio_service = service.audio_service;
+	followed.sls_app_type = service.HasSLS() ? service.sls_app_type : -1;
+	followed_subchid = service.audio_service.subchid;
+	followed_sid = service.sid;
+	stations_monitor->SetFollowed(followed);
+
+	// its current Dynamic Label shown right away, rather than only once sent again
+	DL_STATE dl;
+	if(audio_service_changed && stations_monitor->GetDynamicLabel(service.audio_service.subchid, dl))
+		OnChangeDynamicLabel(dl);
+
 	// (re)init SLS on new service (having SLS) only once
 	if(service.HasSLS() && (audio_service_changed || slideshow->IsEmptySlide())) {
 		slideshow->AwaitSlide();
-		pad_decoder->SetMOTAppType(service.sls_app_type);
 
-		// the Stations window has decoded this service's slides all along: its last one is shown
-		// right away (as if just received), rather than only once the next one is received in full
-		MOT_FILE slide;
-		if(audio_service_changed && stations_monitor->GetSlide(service.audio_service.subchid, slide)) {
-			slideshow->UpdateSlide(slide);
+		// its last slides shown right away, in the order received (as if just received) - the last
+		// one as the slide, the others in the history strip - rather than only once the next one is
+		// received in full. Only the last one is archived: the others were received at an unknown time
+		std::vector<MOT_FILE> slides;
+		if(stations_monitor->GetSlides(service.audio_service.subchid, slides)) {
+			for(const MOT_FILE& slide : slides)
+				slideshow->UpdateSlide(slide);
 			if(!ensemble.IsNone())
-				image_archive.SaveSlide(ensemble.eid, (uint32_t) service.sid, slide);
+				image_archive.SaveSlide(ensemble.eid, (uint32_t) service.sid, slides.back());
 		}
 	}
 }
@@ -3705,27 +3715,33 @@ void EDIScopeQt::FICDiscardedFIB() {
 }
 
 
-// --- PADDecoderObserver (player thread) -----------------------------------------------------------------
-void EDIScopeQt::PADChangeDynamicLabel(const DL_STATE& dl) {
-	PostFromEngine([this, dl]() {OnChangeDynamicLabel(dl);});
-}
-
-void EDIScopeQt::PADChangeSlide(const MOT_FILE& slide) {
-	// the service this slide comes from, as known here (on the player thread) - not the one
-	// selected by the time it reaches the UI thread
-	int sid = slide_service_sid;
-	PostFromEngine([this, slide, sid]() {
-		slideshow->UpdateSlide(slide);
-		if(sid != LISTED_SERVICE::sid_none && !ensemble.IsNone())
-			image_archive.SaveSlide(ensemble.eid, (uint32_t) sid, slide);
+// --- StationsMonitorObserver (stations monitor thread) -----------------------------------------------------------------
+// the selected service's PAD - dropped if another one is selected by the time it reaches the UI thread
+void EDIScopeQt::FollowedDynamicLabel(int subchid, const DL_STATE& dl) {
+	PostFromEngine([this, subchid, dl]() {
+		if(subchid == followed_subchid)
+			OnChangeDynamicLabel(dl);
 	});
 }
 
-void EDIScopeQt::PADFileProgress(const double fraction) {
-	PostFromEngine([this, fraction]() {slideshow->UpdateFileProgress(fraction);});
+void EDIScopeQt::FollowedSlide(int subchid, const MOT_FILE& slide) {
+	PostFromEngine([this, subchid, slide]() {
+		if(subchid != followed_subchid)
+			return;
+		slideshow->UpdateSlide(slide);
+		if(followed_sid != LISTED_SERVICE::sid_none && !ensemble.IsNone())
+			image_archive.SaveSlide(ensemble.eid, (uint32_t) followed_sid, slide);
+	});
 }
 
-void EDIScopeQt::PADLengthError(size_t /*announced_xpad_len*/, size_t /*xpad_len*/) {
+void EDIScopeQt::FollowedSlideProgress(int subchid, double fraction) {
+	PostFromEngine([this, subchid, fraction]() {
+		if(subchid == followed_subchid)
+			slideshow->UpdateFileProgress(fraction);
+	});
+}
+
+void EDIScopeQt::FollowedPADLengthError(int /*subchid*/, size_t /*announced_xpad_len*/, size_t /*xpad_len*/) {
 	fprintf(stderr, "\x1B[31m" "[X-PAD len]" "\x1B[0m" " ");
 }
 
