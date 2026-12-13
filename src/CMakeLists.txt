@@ -32,6 +32,7 @@ list(APPEND ediscope_sources
     fig_analyzer.cpp
     edi_to_eti.cpp
     mnsc_decoder.cpp
+    odr_dabmux_detector.cpp
     stations_monitor.cpp
     )
 

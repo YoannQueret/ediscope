@@ -56,6 +56,7 @@ void FICDecoder::Reset() {
 	oe_announcement_supports.clear();
 	oe_asw_clusters.clear();
 	utc_dt = FIC_DAB_DT();
+	odr_detector.Reset();
 }
 
 void FICDecoder::Process(const uint8_t *data, size_t len) {
@@ -77,6 +78,7 @@ void FICDecoder::ProcessFIB(const uint8_t *data) {
 	uint16_t crc_stored = data[30] << 8 | data[31];
 	uint16_t crc_calced = CalcCRC::CalcCRC_CRC16_CCITT.Calc(data, 30);
 	if(crc_stored != crc_calced) {
+		odr_detector.FIBLost();
 		observer->FICDiscardedFIB();
 		return;
 	}
@@ -244,6 +246,9 @@ void FICDecoder::ProcessFIG0_0(const uint8_t *data, size_t len) {
 void FICDecoder::ProcessFIG0_1(const uint8_t *data, size_t len) {
 	// FIG 0/1 - Basic sub-channel organization
 
+	// for ODRDabMuxDetector
+	std::vector<std::pair<int, size_t>> order;
+
 	// iterate through all sub-channels
 	for(size_t offset = 0; offset < len;) {
 		// (a field running past the end of the FIG: "the rest of the FIG shall be ignored", EN 300 401 clause 5.2.2.0)
@@ -255,6 +260,7 @@ void FICDecoder::ProcessFIG0_1(const uint8_t *data, size_t len) {
 
 		FIC_SUBCHANNEL sc;
 		sc.start = start_address;
+		order.push_back({subchid, start_address});
 
 		bool short_long_form = data[offset] & 0x80;
 		if(short_long_form) {
@@ -311,6 +317,9 @@ void FICDecoder::ProcessFIG0_1(const uint8_t *data, size_t len) {
 				UpdateSubchannel(subchid);
 		}
 	}
+
+	if(odr_detector.ProcessFIG0_1(order))
+		observer->FICChangeODRDabMux(odr_detector.GetText());
 }
 
 void FICDecoder::ProcessFIG0_2(const uint8_t *data, size_t len) {

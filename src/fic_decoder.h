@@ -32,6 +32,7 @@
 #include <mutex>
 
 #include "tools.h"
+#include "odr_dabmux_detector.h"
 
 
 struct FIG0_HEADER {
@@ -591,6 +592,9 @@ public:
 	virtual void FICLogMessage(const std::string& /*message*/) {}
 
 	virtual void FICDiscardedFIB() {}
+
+	// the multiplexer is ODR-DabMux: its name, version and build date, found or changed (see ODRDabMuxDetector)
+	virtual void FICChangeODRDabMux(const std::string& /*text*/) {}
 };
 
 
@@ -599,6 +603,7 @@ class FICDecoder {
 private:
 	FICDecoderObserver *observer;
 	bool disable_dyn_msgs;
+	ODRDabMuxDetector odr_detector;
 
 	void ProcessFIB(const uint8_t *data);
 

@@ -378,6 +378,9 @@ private:
 	// widgets
 	QComboBox *combo_uri;
 	QPushButton *btn_connect;
+	// "ODR" right of it, once the multiplexer is known to be ODR-DabMux (see FICChangeODRDabMux)
+	QLabel *label_odr;
+	QAction *label_odr_action;
 	QPushButton *btn_record;
 	QLabel *label_record;
 	QAction *action_record_service;
@@ -530,6 +533,7 @@ private:
 	void FICChangeOEAnnouncementSwitching(uint32_t key, const FIC_OE_ASW_CLUSTER& cluster) override;
 	void FICChangeUTCDateTime(const FIC_DAB_DT& utc_dt) override;
 	void FICDiscardedFIB() override;
+	void FICChangeODRDabMux(const std::string& text) override;
 
 	// StationsMonitorObserver (stations monitor thread)
 	void FollowedDynamicLabel(int subchid, const DL_STATE& dl) override;

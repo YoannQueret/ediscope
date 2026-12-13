@@ -441,6 +441,13 @@ QWidget* EDIScopeQt::InitToolBar() {
 	connect(btn_connect, &QPushButton::toggled, this, &EDIScopeQt::OnConnectToggled);
 	toolbar->addWidget(btn_connect);
 
+	// the multiplexer, when known to be ODR-DabMux (see ODRDabMuxDetector) - shown
+	// once found
+	label_odr = new QLabel("ODR", toolbar);
+	label_odr->setObjectName("odrBadge");
+	label_odr_action = toolbar->addWidget(label_odr);
+	label_odr_action->setVisible(false);
+
 	// stops the recording in progress - only shown then (a recording is started from the Record
 	// menu), its place kept meanwhile so the toolbar doesn't shift
 	QWidget *record_slot = new QWidget(toolbar);
@@ -1500,6 +1507,8 @@ void EDIScopeQt::StopEnsembleSource() {
 	// thread are dropped (see PostFromEngine)
 	ensemble_player->Flush();
 	fic_decoder->Reset();
+	label_odr_action->setVisible(false);
+	label_odr->setToolTip(QString());
 	mnsc_decoder->Reset();
 	image_archive.Reset();
 	// a new source starts without analysis (see StartSource)
@@ -3708,6 +3717,13 @@ void EDIScopeQt::FICChangeUTCDateTime(const FIC_DAB_DT& utc_dt) {
 	}
 
 	ShowDateTime(true);
+}
+
+void EDIScopeQt::FICChangeODRDabMux(const std::string& text) {
+	PostFromEngine([this, text]() {
+		label_odr->setToolTip("Multiplexer: " + QString::fromStdString(text));
+		label_odr_action->setVisible(true);
+	});
 }
 
 void EDIScopeQt::FICDiscardedFIB() {

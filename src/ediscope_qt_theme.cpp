@@ -137,6 +137,7 @@ QPushButton:checked, QToolButton:checked { border-color: @accent@; color: @accen
 QPushButton:disabled, QToolButton:disabled { color: @text_disabled@; border-color: @disabled_border@; }
 QPushButton#connectButton { background: @accent@; border-color: @accent@; color: @on_accent@; font-weight: 600; padding: 5px 16px; }
 QPushButton#connectButton:checked { background: @input_bg@; color: @accent@; }
+QLabel#odrBadge { color: @text_secondary@; background: @input_bg@; font-size: 11px; font-weight: 700; border-radius: 4px; padding: 2px 7px; }
 QPushButton#recordButton[recording="true"] { border-color: @error@; color: @error@; font-weight: 600; }
 
 QComboBox, QLineEdit {
