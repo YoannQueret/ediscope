@@ -81,6 +81,14 @@ struct DL_RECEIVED {
 };
 
 
+// --- PAD_RECEPTION -----------------------------------------------------------------
+// a new Dynamic Label message (see DL_RECEIVED) or a slide received, for the PAD graph
+struct PAD_RECEPTION {
+	int64_t received_ms;	// system clock
+	bool slide;
+};
+
+
 // --- STATION_CONFIG -----------------------------------------------------------------
 struct STATION_CONFIG {
 	AUDIO_SERVICE audio_service;
@@ -127,6 +135,8 @@ private:
 		STATION_STATE state;
 		std::deque<DL_RECEIVED> dls;	// the last DLS_KEPT received, oldest first
 		std::deque<MOT_FILE> slides;	// the last SLIDES_KEPT received, oldest first
+		std::deque<PAD_RECEPTION> receptions;	// over the last PAD_HISTORY_MS, oldest first
+		void AddReception(int64_t received_ms, bool slide);
 		StationsMonitorObserver *followed_observer;	// told its PAD, if followed - else nullptr
 
 		// the PAD of each frame (24 ms of the sub-channel) - recorded from the first PAD field on (a
@@ -174,6 +184,7 @@ private:
 		bool GetDynamicLabel(DL_STATE& dl) const;
 		// the last Dynamic Label messages received, oldest first - false if none yet
 		bool GetDynamicLabels(std::vector<DL_RECEIVED>& dls) const;
+		void GetPADReceptions(std::vector<PAD_RECEPTION>& receptions) const;
 		// over the last frames (as many as recorded, up to that): false if none yet
 		bool GetPADRates(size_t frames, PAD_RATES& rates) const;
 		// the conformance faults over the last PAD_ISSUES_MS
@@ -242,6 +253,9 @@ public:
 	static const int64_t PAD_HISTORY_MS = 5 * 60 * 1000;	// as shown (see EDIScopeQtPADGraph)
 	// a station's PAD over the last PAD_LONG_FRAMES - false: not a station, or nothing yet
 	bool GetPADRates(int subchid, PAD_RATES& rates);
+	// a station's new Dynamic Label messages and slides over the last PAD_HISTORY_MS, oldest first
+	// - false: not a station
+	bool GetPADReceptions(int subchid, std::vector<PAD_RECEPTION>& receptions);
 	// a station's PAD history, and its PAD over the last PAD_SHORT_FRAMES - false: not a station
 	bool GetPADHistory(int subchid, pad_history_t& history, bool& now_known, PAD_RATES& now);
 

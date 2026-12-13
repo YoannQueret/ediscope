@@ -145,6 +145,8 @@ private:
 		QString info;
 	};
 	std::vector<SHOWN_SLIDE> slides;	// as shown, the latest first
+	// every reception of the last 5 minutes: a marker each, even once no longer shown above
+	std::vector<PAD_RECEPTION> receptions;
 	EDIScopeQtImagePopup *popup;
 
 	// the entry under the pointer: its kind (0: none, 1: Dynamic Label, 2: slide) and position

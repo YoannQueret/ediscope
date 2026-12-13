@@ -73,6 +73,7 @@ void StationsMonitor::Station::Reset() {
 	state.slide_serial = slide_serial + 1;
 	dls.clear();
 	slides.clear();
+	receptions.clear();
 
 	pad_synced = false;
 	frame_pad = PAD_USAGE();
@@ -223,6 +224,7 @@ void StationsMonitor::Station::PADChangeDynamicLabel(const DL_STATE& dl) {
 		dls.push_back({dl, std::chrono::system_clock::now()});
 		while(dls.size() > DLS_KEPT)
 			dls.pop_front();
+		AddReception(std::chrono::duration_cast<std::chrono::milliseconds>(dls.back().received.time_since_epoch()).count(), false);
 	}
 	if(followed_observer)
 		followed_observer->FollowedDynamicLabel(audio_service.subchid, dl);
@@ -234,8 +236,20 @@ void StationsMonitor::Station::PADChangeSlide(const MOT_FILE& slide) {
 	slides.push_back(slide);
 	while(slides.size() > SLIDES_KEPT)
 		slides.pop_front();
+	if(slide.reception_end.time_since_epoch().count())
+		AddReception(std::chrono::duration_cast<std::chrono::milliseconds>(slide.reception_end.time_since_epoch()).count(), true);
 	if(followed_observer)
 		followed_observer->FollowedSlide(audio_service.subchid, slide);
+}
+
+void StationsMonitor::Station::AddReception(int64_t received_ms, bool slide) {
+	receptions.push_back({received_ms, slide});
+	while(!receptions.empty() && received_ms - receptions.front().received_ms > PAD_HISTORY_MS)
+		receptions.pop_front();
+}
+
+void StationsMonitor::Station::GetPADReceptions(std::vector<PAD_RECEPTION>& receptions) const {
+	receptions.assign(this->receptions.begin(), this->receptions.end());
 }
 
 void StationsMonitor::Station::PADFileProgress(const double fraction) {
@@ -397,6 +411,15 @@ bool StationsMonitor::GetDynamicLabels(int subchid, std::vector<DL_RECEIVED>& dl
 	std::lock_guard<std::mutex> lock(stations_mutex);
 	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
 	return it != stations.end() && it->second->GetDynamicLabels(dls);
+}
+
+bool StationsMonitor::GetPADReceptions(int subchid, std::vector<PAD_RECEPTION>& receptions) {
+	std::lock_guard<std::mutex> lock(stations_mutex);
+	std::map<int, std::unique_ptr<Station>>::iterator it = stations.find(subchid);
+	if(it == stations.end())
+		return false;
+	it->second->GetPADReceptions(receptions);
+	return true;
 }
 
 bool StationsMonitor::GetSlides(int subchid, std::vector<MOT_FILE>& slides) {

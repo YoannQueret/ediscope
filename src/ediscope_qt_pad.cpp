@@ -410,7 +410,8 @@ EDIScopeQtPADWindow::EDIScopeQtPADWindow(QWidget *main_window, StationsMonitor *
 			"indicators) and other (F-PAD, contents indicators, other applications); the rest up to the capacity is padding. Each "
 			"value is the average over about 1 s. For an MP2 service the room an encoder reserves can't be told apart from the "
 			"audio: only what is announced counts. The last 5 minutes, recorded for every service. Above the graph, the last Dynamic "
-			"Label messages and slides received, each with its marker on the graph (hover to highlight it).", this);
+			"Label messages and slides received (hover one to highlight its marker); on the graph, a marker for every new Dynamic Label "
+			"message and slide of the last 5 minutes.", this);
 	note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(note, "muted");
 	layout->addWidget(note);
@@ -648,6 +649,7 @@ void EDIScopeQtPADWindow::ClearReceptions(const QString& dl_title, const QString
 	dls.clear();
 	dl_texts.clear();
 	slides.clear();
+	receptions.clear();
 	popup->hide();
 	dl_block->SetTitle(dl_title);
 	slides_block->SetTitle(slides_title);
@@ -761,6 +763,8 @@ void EDIScopeQtPADWindow::RefreshReceptions() {
 			popup->hide();
 	}
 
+	receptions.clear();
+	monitor->GetPADReceptions(subchid, receptions);
 	UpdateMarkers(system_now_ms);
 }
 
@@ -809,21 +813,24 @@ void EDIScopeQtPADWindow::ElideDynamicLabels() {
 }
 
 void EDIScopeQtPADWindow::UpdateMarkers(int64_t system_now_ms) {
+	// the reception under the pointer, if any
+	int64_t hovered_ms = 0;
+	if(hovered_kind == 1 && hovered_index < dls.size())
+		hovered_ms = ToMs(dls[hovered_index].received);
+	else if(hovered_kind == 2 && hovered_index < slides.size())
+		hovered_ms = ToMs(slides[hovered_index].file.reception_end);
+
 	// a marker for each reception within the graph's time span
 	std::vector<EDIScopeQtPADGraph::MARKER> markers;
 	int highlighted = -1;
-	auto add = [&](int64_t received_ms, bool slide, bool hovered) {
-		int64_t age = system_now_ms - received_ms;
-		if(!received_ms || age < 0 || age > StationsMonitor::PAD_HISTORY_MS)
-			return;
-		if(hovered)
+	for(const PAD_RECEPTION& reception : receptions) {
+		int64_t age = system_now_ms - reception.received_ms;
+		if(age < 0 || age > StationsMonitor::PAD_HISTORY_MS)
+			continue;
+		if(hovered_ms && reception.received_ms == hovered_ms && reception.slide == (hovered_kind == 2))
 			highlighted = (int) markers.size();
-		markers.push_back({age, slide});
-	};
-	for(size_t i = 0; i < dls.size(); i++)
-		add(ToMs(dls[i].received), false, hovered_kind == 1 && hovered_index == i);
-	for(size_t i = 0; i < slides.size(); i++)
-		add(ToMs(slides[i].file.reception_end), true, hovered_kind == 2 && hovered_index == i);
+		markers.push_back({age, reception.slide});
+	}
 	graph->SetMarkers(markers, highlighted);
 }
 
