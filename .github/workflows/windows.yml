@@ -1,15 +1,14 @@
 # Windows build: one self-contained ediscope.exe (every library linked statically, Qt included),
-# built with MSYS2 (UCRT64, MinGW-w64) - on every tag (attached to its GitHub release), or by hand
-# from the Actions tab
+# built with MSYS2 (UCRT64, MinGW-w64) - on every tag, for the release (see release.yml), or by
+# hand from the Actions tab (the executable: an artifact of the run)
 name: Windows build
 
 on:
-  push:
-    tags: ['*']
+  workflow_call:      # from release.yml, on every tag
   workflow_dispatch:
 
 permissions:
-  contents: write  # to attach the executable to the tag's release
+  contents: read
 
 jobs:
   windows:
@@ -98,9 +97,3 @@ jobs:
         with:
           name: ${{ env.EXE }}
           path: ${{ env.EXE }}
-
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
-        with:
-          files: ${{ env.EXE }}

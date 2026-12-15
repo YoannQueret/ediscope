@@ -1,18 +1,18 @@
 # macOS build: a disk image with EDIScope.app for Apple Silicon - Qt and every library it needs
-# inside (macdeployqt) - on every tag (attached to its GitHub release), or by hand from the
-# Actions tab. Not signed with an Apple Developer ID (signed ad hoc only): on its first launch,
-# macOS blocks it until allowed in System Settings > Privacy & Security. The libraries come from
-# Homebrew, built for the runner's macOS: the app needs that version (15) or a later one. No
-# Intel build: Homebrew no longer provides its packages for Intel Macs
+# inside (macdeployqt) - on every tag, for the release (see release.yml), or by hand from the
+# Actions tab (the disk image: an artifact of the run). Not signed with an Apple Developer ID
+# (signed ad hoc only): on its first launch, macOS blocks it until allowed in System Settings >
+# Privacy & Security. The libraries come from Homebrew, built for the runner's macOS: the app
+# needs that version (15) or a later one. No Intel build: Homebrew no longer provides its packages
+# for Intel Macs
 name: macOS build
 
 on:
-  push:
-    tags: ['*']
+  workflow_call:      # from release.yml, on every tag
   workflow_dispatch:
 
 permissions:
-  contents: write  # to attach the disk image to the tag's release
+  contents: read
 
 env:
   FDK_AAC_VERSION: v2.0.3
@@ -95,9 +95,3 @@ jobs:
         with:
           name: ${{ env.DMG }}
           path: ${{ env.DMG }}
-
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
-        with:
-          files: ${{ env.DMG }}

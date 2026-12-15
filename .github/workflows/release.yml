@@ -1,0 +1,42 @@
+# EDIScope release: on every tag (pushed by release.sh), the Windows, Linux and macOS builds, then
+# the tag's GitHub release with all their files at once - created only once every build succeeded,
+# so that the new-version notice (GitHub's latest release) never points to a release missing some
+name: Release
+
+on:
+  push:
+    tags: ['*']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
+  linux:
+    uses: ./.github/workflows/linux.yml
+  macos:
+    uses: ./.github/workflows/macos.yml
+
+  publish:
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # to create the release
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ediscope-*
+          path: release
+          merge-multiple: true
+
+      - name: Check the files
+        run: |
+          ls -l release
+          # Windows exe, x86_64 and aarch64 AppImages, macOS dmg
+          test "$(ls release | wc -l)" -eq 4
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: release/*
+          fail_on_unmatched_files: true
