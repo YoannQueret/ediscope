@@ -70,9 +70,36 @@ jobs:
           chmod u+w "$APP/Contents/Frameworks/libSDL3.dylib"
           install_name_tool -id @rpath/libSDL3.dylib "$APP/Contents/Frameworks/libSDL3.dylib"
 
-          # self-contained: no library left from Homebrew
-          if find "$APP" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} \; 2>/dev/null \
-              | grep -E '^[[:space:]]+(/opt/homebrew|/usr/local)/'; then
+          # self-contained: no library left from Homebrew. macdeployqt misses some references (a
+          # library Homebrew gives through two paths): pointed here to the copy in the bundle, and
+          # no Homebrew search path kept (a Mac with Homebrew would load its libraries instead)
+          FRAMEWORKS="$APP/Contents/Frameworks"
+          HOMEBREW='^(/opt/homebrew|/usr/local)/'
+          left=0
+          while IFS= read -r -d '' f; do
+            file -b "$f" | grep -q 'Mach-O' || continue
+            id=$(otool -D "$f" | tail -n +2)
+            for dep in $(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E "$HOMEBREW"); do
+              case "$dep" in
+                *.framework/*) rel="$(basename "${dep%%.framework/*}").framework/${dep#*.framework/}" ;;
+                *) rel=$(basename "$dep") ;;
+              esac
+              if [ ! -e "$FRAMEWORKS/$rel" ]; then
+                echo "::error::$f: $dep (not in the bundle)"
+                left=1
+              elif [ "$dep" = "$id" ]; then
+                install_name_tool -id "@executable_path/../Frameworks/$rel" "$f"
+              else
+                echo "$f: $dep -> @executable_path/../Frameworks/$rel"
+                install_name_tool -change "$dep" "@executable_path/../Frameworks/$rel" "$f"
+              fi
+            done
+            for rpath in $(otool -l "$f" | awk '$1 == "cmd" { cmd = $2 } cmd == "LC_RPATH" && $1 == "path" { print $2 }' | grep -E "$HOMEBREW"); do
+              echo "$f: rpath $rpath removed"
+              install_name_tool -delete_rpath "$rpath" "$f"
+            done
+          done < <(find "$APP/Contents" -type f -print0)
+          if [ "$left" != 0 ]; then
             echo "::error::EDIScope.app still depends on Homebrew libraries (listed above)"
             exit 1
           fi
