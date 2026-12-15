@@ -1,0 +1,91 @@
+# macOS build: one disk image per architecture (Apple Silicon, Intel) with EDIScope.app - Qt and
+# every library it needs inside (macdeployqt) - on every tag (attached to its GitHub release), or
+# by hand from the Actions tab. Not signed with an Apple Developer ID (signed ad hoc only): on
+# its first launch, macOS blocks it until allowed in System Settings > Privacy & Security. The
+# libraries come from Homebrew, built for the runner's macOS: the app needs that version (15) or
+# a later one
+name: macOS build
+
+on:
+  push:
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # to attach the disk images to the tag's release
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # the whole history and the tags, for the version (git describe)
+
+      # actions/checkout turns the tag of a tag-triggered run into a lightweight one, which
+      # "git describe" (used by CMake for the version) ignores - restore the annotated tags
+      - name: Restore annotated tags
+        run: git fetch --force --tags origin
+
+      - name: Install dependencies
+        run: brew install qt sdl2 mpg123 fdk-aac openssl@3 pkgconf ninja
+
+      # OpenSSL is "keg-only" in Homebrew: not found by pkg-config unless pointed at
+      - name: Configure
+        run: |
+          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_FDK-AAC=1 \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Package
+        run: |
+          VERSION=$(git describe --tags --dirty)
+          DMG=ediscope-$VERSION-macos-${{ matrix.arch }}.dmg
+          APP=build/src/EDIScope.app
+
+          # Qt and the other libraries copied into the bundle
+          macdeployqt "$APP"
+
+          # self-contained: no library left from Homebrew
+          if find "$APP" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} \; 2>/dev/null \
+              | grep -E '^[[:space:]]+(/opt/homebrew|/usr/local)/'; then
+            echo "::error::EDIScope.app still depends on Homebrew libraries (listed above)"
+            exit 1
+          fi
+
+          # macdeployqt changed the libraries: signed again, ad hoc (Apple Silicon only runs signed code)
+          codesign --force --deep --sign - "$APP"
+
+          # it starts: every library found (the help, before any window)
+          "$APP/Contents/MacOS/EDIScope" -h 2>&1 | head -1 | grep "EDIScope"
+
+          # the disk image: the app, and a link to /Applications to drag it onto
+          mkdir dmg
+          cp -R "$APP" dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname EDIScope -srcfolder dmg -ov -format UDZO "$DMG"
+
+          echo "DMG=$DMG" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.DMG }}
+          path: ${{ env.DMG }}
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ env.DMG }}

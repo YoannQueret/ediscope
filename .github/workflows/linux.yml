@@ -1,0 +1,104 @@
+# Linux build: one AppImage per architecture (x86_64, aarch64) - EDIScope with Qt and every
+# library it needs, besides the system's own (glibc, X11/OpenGL, audio servers) - on every tag
+# (attached to its GitHub release), or by hand from the Actions tab. Built on Ubuntu 22.04: an
+# AppImage runs on distributions with this glibc (2.35) or a newer one (Debian 12, Ubuntu 22.04,
+# ... and later)
+name: Linux build
+
+on:
+  push:
+    tags: ['*']
+  workflow_dispatch:
+
+permissions:
+  contents: write  # to attach the AppImages to the tag's release
+
+jobs:
+  appimage:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            qt_host: linux
+            qt_arch: linux_gcc_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # the whole history and the tags, for the version (git describe)
+
+      # actions/checkout turns the tag of a tag-triggered run into a lightweight one, which
+      # "git describe" (used by CMake for the version) ignores - restore the annotated tags
+      - name: Restore annotated tags
+        run: git fetch --force --tags origin
+
+      # the libraries EDIScope links, and those of Qt's X11 platform plugin (copied into the
+      # AppImage by linuxdeploy) - FDK-AAC is in Ubuntu's multiverse
+      - name: Install dependencies
+        run: |
+          sudo add-apt-repository -y multiverse
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config \
+            libsdl2-dev libmpg123-dev libfdk-aac-dev libssl-dev \
+            libgl1-mesa-dev libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
+
+      # Ubuntu 22.04's own Qt 6 is too old: the one of the Qt project (built against glibc 2.28)
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: ${{ matrix.qt_host }}
+          target: desktop
+          arch: ${{ matrix.qt_arch }}
+          cache: true
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_FDK-AAC=1
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Package
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1  # no FUSE on the runners, for linuxdeploy's own AppImages
+        run: |
+          VERSION=$(git describe --tags --dirty)
+          APPIMAGE=ediscope-$VERSION-linux-${{ matrix.arch }}.AppImage
+
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.arch }}.AppImage
+          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-${{ matrix.arch }}.AppImage
+          chmod +x linuxdeploy-*.AppImage
+
+          # the icon's name: the one the desktop file gives (Icon=ediscope)
+          cp res/ediscope-icon.png ediscope.png
+          export QMAKE=$(which qmake)
+          export LDAI_OUTPUT=$APPIMAGE
+          ./linuxdeploy-${{ matrix.arch }}.AppImage --appdir AppDir \
+            --executable build/src/ediscope \
+            --desktop-file res/ediscope.desktop \
+            --icon-file ediscope.png \
+            --plugin qt --output appimage
+
+          # it starts: every library found (the help, before any window)
+          chmod +x "$APPIMAGE"
+          ./"$APPIMAGE" -h 2>&1 | head -1 | grep "EDIScope"
+
+          echo "APPIMAGE=$APPIMAGE" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.APPIMAGE }}
+          path: ${{ env.APPIMAGE }}
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: ${{ env.APPIMAGE }}

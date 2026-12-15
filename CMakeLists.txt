@@ -60,7 +60,8 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+# (Apple's own Clang included: "AppleClang")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(CMAKE_COMPILER_IS_CLANGXX 1)
 endif()
 
@@ -98,6 +99,10 @@ if(WIN32)
 else()
     # enable newer POSIX API
     add_definitions(-D_POSIX_C_SOURCE=200809L)
+    if(APPLE)
+        # ... without hiding the rest of macOS' API (timegm, ...), which _POSIX_C_SOURCE alone does
+        add_definitions(-D_DARWIN_C_SOURCE)
+    endif()
 endif()
 
 

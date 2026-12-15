@@ -96,8 +96,23 @@ if(WIN32)
     # static Qt would link every image format plugin (TIFF, WebP, ... and their libraries): only
     # JPEG is needed - MOT slides and SPI logos are JPEG or PNG, and PNG is built into Qt itself
     qt_import_plugins(ediscope EXCLUDE_BY_TYPE imageformats INCLUDE Qt6::QJpegPlugin)
+elseif(APPLE)
+    # an application bundle, EDIScope.app, with its icon - Qt and the other libraries are copied
+    # into it by macdeployqt (see .github/workflows/macos.yml)
+    set(EDISCOPE_ICNS ${CMAKE_SOURCE_DIR}/res/ediscope.icns)
+    set_source_files_properties(${EDISCOPE_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(ediscope PRIVATE ${EDISCOPE_ICNS})
+    set_target_properties(ediscope PROPERTIES
+        MACOSX_BUNDLE ON
+        OUTPUT_NAME EDIScope
+        MACOSX_BUNDLE_BUNDLE_NAME EDIScope
+        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.yoannqueret.ediscope
+        MACOSX_BUNDLE_ICON_FILE ediscope.icns
+        MACOSX_BUNDLE_BUNDLE_VERSION "${VERSION_OUTPUT}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${VERSION_OUTPUT}"
+        )
 endif()
-install(TARGETS ediscope DESTINATION bin)
+install(TARGETS ediscope DESTINATION bin BUNDLE DESTINATION .)
 
 # Also register a desktop launcher + icon for the current user right after every build (not
 # just on "make install"), pointing straight at this build's own output - so the taskbar/dock
