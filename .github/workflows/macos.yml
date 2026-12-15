@@ -1,9 +1,9 @@
-# macOS build: one disk image per architecture (Apple Silicon, Intel) with EDIScope.app - Qt and
-# every library it needs inside (macdeployqt) - on every tag (attached to its GitHub release), or
-# by hand from the Actions tab. Not signed with an Apple Developer ID (signed ad hoc only): on
-# its first launch, macOS blocks it until allowed in System Settings > Privacy & Security. The
-# libraries come from Homebrew, built for the runner's macOS: the app needs that version (15) or
-# a later one
+# macOS build: a disk image with EDIScope.app for Apple Silicon - Qt and every library it needs
+# inside (macdeployqt) - on every tag (attached to its GitHub release), or by hand from the
+# Actions tab. Not signed with an Apple Developer ID (signed ad hoc only): on its first launch,
+# macOS blocks it until allowed in System Settings > Privacy & Security. The libraries come from
+# Homebrew, built for the runner's macOS: the app needs that version (15) or a later one. No
+# Intel build: Homebrew no longer provides its packages for Intel Macs
 name: macOS build
 
 on:
@@ -12,19 +12,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write  # to attach the disk images to the tag's release
+  contents: write  # to attach the disk image to the tag's release
+
+env:
+  FDK_AAC_VERSION: v2.0.3
 
 jobs:
   macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
 
     steps:
       - uses: actions/checkout@v5
@@ -36,13 +31,24 @@ jobs:
       - name: Restore annotated tags
         run: git fetch --force --tags origin
 
+      # Qt: only qtbase (macdeployqt included); SDL2: sdl2-compat, on top of SDL3
       - name: Install dependencies
-        run: brew install qt sdl2 mpg123 fdk-aac openssl@3 pkgconf ninja
+        run: brew install qtbase sdl2 mpg123 openssl@3 pkgconf ninja
+
+      # Homebrew no longer provides FDK-AAC (its license policy): built from its sources, as a
+      # static library - nothing more to copy into the bundle
+      - name: Build FDK-AAC
+        run: |
+          git clone --depth 1 --branch "$FDK_AAC_VERSION" https://github.com/mstorsjo/fdk-aac.git fdk-aac
+          cmake -S fdk-aac -B fdk-aac/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/fdk-aac"
+          cmake --build fdk-aac/build
+          cmake --install fdk-aac/build
 
       # OpenSSL is "keg-only" in Homebrew: not found by pkg-config unless pointed at
       - name: Configure
         run: |
-          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/fdk-aac/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUSE_FDK-AAC=1 \
             -DCMAKE_PREFIX_PATH="$(brew --prefix)"
 
@@ -52,11 +58,17 @@ jobs:
       - name: Package
         run: |
           VERSION=$(git describe --tags --dirty)
-          DMG=ediscope-$VERSION-macos-${{ matrix.arch }}.dmg
+          DMG=ediscope-$VERSION-macos-arm64.dmg
           APP=build/src/EDIScope.app
 
           # Qt and the other libraries copied into the bundle
           macdeployqt "$APP"
+
+          # SDL3, which sdl2-compat loads when SDL starts (not linked: unseen by macdeployqt) -
+          # looked for next to it first
+          cp -L "$(brew --prefix sdl3)/lib/libSDL3.dylib" "$APP/Contents/Frameworks/libSDL3.dylib"
+          chmod u+w "$APP/Contents/Frameworks/libSDL3.dylib"
+          install_name_tool -id @rpath/libSDL3.dylib "$APP/Contents/Frameworks/libSDL3.dylib"
 
           # self-contained: no library left from Homebrew
           if find "$APP" -type f \( -name '*.dylib' -o -perm -u+x \) -exec otool -L {} \; 2>/dev/null \
