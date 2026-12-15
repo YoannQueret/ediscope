@@ -98,6 +98,10 @@ if(WIN32)
 else()
     # enable newer POSIX API
     add_definitions(-D_POSIX_C_SOURCE=200809L)
+    if(APPLE)
+        # _POSIX_C_SOURCE alone hides non-POSIX socket APIs (e.g. multicast: struct ip_mreq)
+        add_definitions(-D_DARWIN_C_SOURCE)
+    endif()
 endif()
 
 
