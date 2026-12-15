@@ -140,14 +140,14 @@ struct SPI_PROGRAMME_GROUP {
 	int short_id;	// -1 if absent
 	int num_of_items;	// -1 if absent
 
-	static const int TYPE_SERIES = 0x02;
-	static const int TYPE_SHOW = 0x03;
-	static const int TYPE_PROGRAM_CONCEPT = 0x04;
-	static const int TYPE_MAGAZINE = 0x05;
-	static const int TYPE_PROGRAM_COMPILATION = 0x06;
-	static const int TYPE_OTHER_COLLECTION = 0x07;
-	static const int TYPE_OTHER_CHOICE = 0x08;
-	static const int TYPE_TOPIC = 0x09;
+	static constexpr int TYPE_SERIES = 0x02;
+	static constexpr int TYPE_SHOW = 0x03;
+	static constexpr int TYPE_PROGRAM_CONCEPT = 0x04;
+	static constexpr int TYPE_MAGAZINE = 0x05;
+	static constexpr int TYPE_PROGRAM_COMPILATION = 0x06;
+	static constexpr int TYPE_OTHER_COLLECTION = 0x07;
+	static constexpr int TYPE_OTHER_CHOICE = 0x08;
+	static constexpr int TYPE_TOPIC = 0x09;
 	int type;	// TYPE_* above, -1 if absent
 
 	std::map<std::string,std::string> short_names;
