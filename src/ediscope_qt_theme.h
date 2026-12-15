@@ -37,7 +37,7 @@
 // widgets read these colours when they paint; text given a role (SetRole) is coloured by the style
 // sheet; anything else is redrawn by its owner when the theme changes
 namespace EDIScopeQtTheme {
-	// SYSTEM: dark or light, as the desktop's colour scheme (dark if the desktop doesn't tell)
+	// SYSTEM: dark or light, as the desktop's colour scheme (light if the desktop doesn't tell)
 	enum class Theme {SYSTEM, DARK, LIGHT};
 
 	// general

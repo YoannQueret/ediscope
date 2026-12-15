@@ -337,9 +337,10 @@ QLabel[role="error"] { color: @error@; }
 
 	void Apply(QApplication& app, Theme theme) {
 		current_theme = theme;
-		// the desktop's colour scheme - its own, as EDIScope never sets one for the application
+		// the desktop's colour scheme - its own, as EDIScope never sets one for the application - light
+		// if it doesn't tell
 		if(theme == Theme::SYSTEM)
-			theme = QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Light ? Theme::LIGHT : Theme::DARK;
+			theme = QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark ? Theme::DARK : Theme::LIGHT;
 		effective_theme = theme;
 		const palette_t& palette = theme == Theme::LIGHT ? light_palette : dark_palette;
 
