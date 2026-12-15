@@ -1,7 +1,7 @@
 #!/bin/bash
 # EDIScope release: sets the version, commits, tags and pushes - pushing the tag starts the
 # Windows, Linux and macOS builds on GitHub Actions (release.yml); the tag's release appears, with
-# all their files, once every build succeeded.
+# the Windows and Linux files, once both builds succeeded - the macOS disk image is added later.
 #
 # Usage: ./release.sh [X.Y.Z]
 #   without a version: the last tag's patch number + 1 (e.g. 2.0.6 -> 2.0.7)
@@ -71,4 +71,4 @@ git push -q "$REMOTE" "$VERSION"
 echo
 echo "EDIScope $VERSION released."
 echo "  Builds:  $REPO_URL/actions/workflows/release.yml"
-echo "  Release: $REPO_URL/releases/tag/$VERSION (once every build succeeded)"
+echo "  Release: $REPO_URL/releases/tag/$VERSION (Windows and Linux first, macOS later)"

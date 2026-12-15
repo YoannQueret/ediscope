@@ -1,6 +1,8 @@
-# EDIScope release: on every tag (pushed by release.sh), the Windows, Linux and macOS builds, then
-# the tag's GitHub release with all their files at once - created only once every build succeeded,
-# so that the new-version notice (GitHub's latest release) never points to a release missing some
+# EDIScope release: on every tag (pushed by release.sh), the Windows, Linux and macOS builds; the
+# tag's GitHub release is created with the Windows and Linux files at once, once both builds
+# succeeded, so that the new-version notice (GitHub's latest release) never points to a release
+# missing some. The macOS disk image is added to it afterwards, as its build is often much later
+# (runners in short supply): it never holds the release back
 name: Release
 
 on:
@@ -19,24 +21,47 @@ jobs:
     uses: ./.github/workflows/macos.yml
 
   publish:
-    needs: [windows, linux, macos]
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write  # to create the release
     steps:
+      # by name: the macOS disk image may be there too, if its build was the first to end
       - uses: actions/download-artifact@v7
         with:
-          pattern: ediscope-*
+          pattern: ediscope-*-windows-*
+          path: release
+          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ediscope-*-linux-*
           path: release
           merge-multiple: true
 
       - name: Check the files
         run: |
           ls -l release
-          # Windows exe, x86_64 and aarch64 AppImages, macOS dmg
-          test "$(ls release | wc -l)" -eq 4
+          # Windows exe, x86_64 and aarch64 AppImages
+          test "$(ls release | wc -l)" -eq 3
 
       - uses: softprops/action-gh-release@v3
         with:
           files: release/*
+          fail_on_unmatched_files: true
+
+  publish-macos:
+    needs: [publish, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # to add the disk image to the release
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ediscope-*-macos-*.dmg
+          path: release
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: release/*.dmg
           fail_on_unmatched_files: true
