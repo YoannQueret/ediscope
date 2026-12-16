@@ -385,9 +385,6 @@ void EDIScopeQt::InitMenus() {
 	action_fig->setCheckable(true);
 	action_stations = menu_tools->addAction("S&tations");
 	action_stations->setCheckable(true);
-	action_wm = menu_tools->addAction("&Watermark");
-	action_wm->setCheckable(true);
-	action_wm->setVisible(false);	// only with a decoder program set (see ApplyWatermarkProgram)
 
 	QMenu *menu_record = menuBar()->addMenu("&Record");
 	action_record_service = menu_record->addAction("Record current &service", this, &EDIScopeQt::StartServiceRecording);
@@ -538,14 +535,6 @@ QWidget* EDIScopeQt::InitToolBar() {
 	connect(btn_stations, &QPushButton::toggled, action_stations, &QAction::setChecked);
 	connect(action_stations, &QAction::triggered, btn_stations, &QPushButton::setChecked);
 	shortcut_actions["stations"] = toolbar->addWidget(btn_stations);
-
-	btn_wm = new QPushButton("Watermark", toolbar);
-	btn_wm->setCheckable(true);
-	btn_wm->setToolTip("The audio watermark of the service played (audience measurement), from the external decoder set in the settings");
-	connect(btn_wm, &QPushButton::toggled, this, &EDIScopeQt::OnWatermarkToggled);
-	connect(btn_wm, &QPushButton::toggled, action_wm, &QAction::setChecked);
-	connect(action_wm, &QAction::triggered, btn_wm, &QPushButton::setChecked);
-	shortcut_actions["wm"] = toolbar->addWidget(btn_wm);
 	ApplyToolbarShortcuts();
 
 	QWidget *spacer = new QWidget(toolbar);
@@ -807,8 +796,10 @@ void EDIScopeQt::InitWidgets() {
 	mnsc_window = new EDIScopeQtMNSCWindow(this);
 	connect(mnsc_window, &EDIScopeQtMNSCWindow::Closed, this, [this]() {btn_mnsc->setChecked(false);});
 
+	// a tool window as the margin's: opened from its status bar indicator only
 	wm_window = new EDIScopeQtWatermarkWindow(this, watermark_decoder);
-	connect(wm_window, &EDIScopeQtWatermarkWindow::Closed, this, [this]() {btn_wm->setChecked(false);});
+	connect(wm_window, &EDIScopeQtToolWindow::Closed, this, [this]() {HideToolWindow(wm_window);});
+	connect(wm_window, &EDIScopeQtToolWindow::BackRequested, this, [this]() {GoBack(wm_window);});
 	connect(watermark_decoder, &EDIScopeQtWatermarkDecoder::Changed, this, &EDIScopeQt::UpdateWatermarkIndicator);
 
 	stations_window = new EDIScopeQtStationsWindow(this, stations_monitor);
@@ -2104,8 +2095,7 @@ void EDIScopeQt::ShowSettings() {
 	QStringList current = ToolbarShortcuts();
 	std::vector<std::pair<QString, QCheckBox*>> boxes;
 	for(const std::pair<const char*, const char*>& tool : std::vector<std::pair<const char*, const char*>>{
-			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"},
-			{"wm", "Watermark (with a working decoder)"}}) {
+			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"}}) {
 		QCheckBox *box = new QCheckBox(tool.second, &dialog);
 		box->setChecked(current.contains(tool.first));
 		layout->addWidget(box);
@@ -2267,8 +2257,8 @@ void EDIScopeQt::ShowSettings() {
 	connect(wm_edit, &QLineEdit::textChanged, &dialog, check_wm);
 	check_wm();
 	QLabel *wm_note = new QLabel("An external program, not part of EDIScope, that decodes the audio watermark (audience measurement) "
-			"of the service played: EDIScope feeds it the audio and shows what it finds - in the status bar, and in the Watermark "
-			"window (Tools menu). How such a program works with EDIScope is described in doc/watermark-decoder.md.", &dialog);
+			"of the service played: EDIScope feeds it the audio and shows what it finds in the status bar - a click there opens "
+			"the Watermark window, with every detail. How such a program works with EDIScope is described in doc/watermark-decoder.md.", &dialog);
 	wm_note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(wm_note, "muted");
 	layout->addWidget(wm_note);
@@ -2358,9 +2348,6 @@ QStringList EDIScopeQt::ToolbarShortcuts() {
 void EDIScopeQt::ApplyToolbarShortcuts() {
 	// none in the one-window mode: the bar on the left has every tool
 	QStringList shortcuts = one_window ? QStringList() : ToolbarShortcuts();
-	// the watermark's: only with a decoder program set
-	if(!watermark_decoder->IsEnabled())
-		shortcuts.removeAll("wm");
 	bool any = false;
 	for(const std::pair<const QString, QAction*>& kv : shortcut_actions) {
 		kv.second->setVisible(shortcuts.contains(kv.first));
@@ -2398,7 +2385,6 @@ void EDIScopeQt::InitSideBar() {
 		{nullptr, ann_window, btn_ann, Kind::ANNOUNCEMENTS},
 		{nullptr, mnsc_window, btn_mnsc, Kind::MNSC},
 		{nullptr, fig_window, btn_fig, Kind::FIG},
-		{nullptr, wm_window, btn_wm, Kind::WATERMARK},
 	};
 	QActionGroup *group = new QActionGroup(side_bar);
 	group->setExclusive(true);
@@ -2424,10 +2410,6 @@ void EDIScopeQt::InitSideBar() {
 			UpdateSideBar();	// e.g. the page already shown clicked again: still checked
 		});
 	}
-	// the watermark's: only with a decoder that passed its check (see UpdateWatermarkVisibility)
-	for(const SIDE_ENTRY& entry : side_entries)
-		if(entry.window == wm_window)
-			entry.action->setVisible(false);
 	UpdateSideBarIcons();
 	UpdateSideBar();
 }
@@ -2450,8 +2432,9 @@ void EDIScopeQt::SetOneWindow(bool enabled) {
 	for(const SIDE_ENTRY& entry : side_entries)
 		if(entry.window && (entry.window->isVisible() || (entry.button && entry.button->isChecked())))
 			entry.window->Dismiss();
-	// the pages without an icon of their own (opened from the margin indicator / the Dynamic Label title)
-	for(EDIScopeQtToolWindow *window : {static_cast<EDIScopeQtToolWindow*>(margin_window), static_cast<EDIScopeQtToolWindow*>(pad_window)})
+	// the pages without an icon of their own (opened from the margin / watermark indicator, the Dynamic Label title)
+	for(EDIScopeQtToolWindow *window : {static_cast<EDIScopeQtToolWindow*>(margin_window), static_cast<EDIScopeQtToolWindow*>(wm_window),
+			static_cast<EDIScopeQtToolWindow*>(pad_window)})
 		if(window->isVisible())
 			window->Dismiss();
 
@@ -2459,6 +2442,7 @@ void EDIScopeQt::SetOneWindow(bool enabled) {
 		if(entry.window)
 			entry.window->SetEmbedded(enabled ? pages : nullptr);
 	margin_window->SetEmbedded(enabled ? pages : nullptr);
+	wm_window->SetEmbedded(enabled ? pages : nullptr);
 	pad_window->SetEmbedded(enabled ? pages : nullptr);
 	pages->setCurrentIndex(0);
 
@@ -2916,38 +2900,21 @@ void EDIScopeQt::OnMNSCToggled(bool checked) {
 }
 
 // --- watermark -----------------------------------------------------------------
-void EDIScopeQt::OnWatermarkToggled(bool checked) {
-	if(!checked) {
-		HideToolWindow(wm_window);
-		return;
-	}
-	ShowToolWindow(wm_window);
+void EDIScopeQt::ShowWatermarkWindow() {
+	ShowPageFrom(wm_window);
+	if(!wm_window->IsEmbedded())
+		wm_window->activateWindow();
 }
 
 void EDIScopeQt::ApplyWatermarkProgram(const QString& program) {
 	watermark_decoder->SetProgram(program);	// its check's result: Changed
-	UpdateWatermarkVisibility();
 	UpdateWatermarkIndicator();
 }
 
-void EDIScopeQt::UpdateWatermarkVisibility() {
-	// nothing of it without a program that passed its check: no Tools menu entry, no shortcut, no
-	// icon in the side bar (nor indicator, see UpdateWatermarkIndicator)
-	bool enabled = watermark_decoder->IsEnabled();
-	if(enabled == wm_shown)
-		return;
-	wm_shown = enabled;
-	if(!enabled && (btn_wm->isChecked() || wm_window->isVisible()))
-		wm_window->Dismiss();
-	action_wm->setVisible(enabled);
-	for(const SIDE_ENTRY& entry : side_entries)
-		if(entry.window == wm_window)
-			entry.action->setVisible(enabled);
-	ApplyToolbarShortcuts();
-}
-
 void EDIScopeQt::UpdateWatermarkIndicator() {
-	UpdateWatermarkVisibility();
+	// nothing of it without a program that passed its check (its window opened only from here)
+	if(!watermark_decoder->IsEnabled() && wm_window->isVisible())
+		wm_window->Dismiss();
 
 	using State = EDIScopeQtWatermarkDecoder::State;
 	const State state = watermark_decoder->GetState();
@@ -3201,10 +3168,7 @@ bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
 	}
 
 	if((watched == wm_block || watched == status_wm || watched == wm_icon) && event->type() == QEvent::MouseButtonRelease) {
-		if(btn_wm->isChecked())
-			ShowToolWindow(wm_window);
-		else
-			btn_wm->setChecked(true);	// as from the Tools menu
+		ShowWatermarkWindow();
 		return true;
 	}
 

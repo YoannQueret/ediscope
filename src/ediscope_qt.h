@@ -278,17 +278,13 @@ private:
 	// settings (see doc/watermark-decoder.md) - without one, nothing of it is shown, nor started:
 	// no indicator in the status bar, no window
 	EDIScopeQtWatermarkDecoder *watermark_decoder;
-	QPushButton *btn_wm;
-	QAction *action_wm;
-	EDIScopeQtWatermarkWindow *wm_window;
+	EDIScopeQtWatermarkWindow *wm_window;	// a tool window as the margin's, opened from the indicator only
 	QWidget *wm_block;				// the status bar indicator: its icon and text, as one (one tooltip, one click)
 	QLabel *wm_icon;
 	QLabel *status_wm;
-	void OnWatermarkToggled(bool checked);
+	void ShowWatermarkWindow();
 	// the program set: checked first - shown, or not at all, as it passed its check or not
 	void ApplyWatermarkProgram(const QString& program);
-	bool wm_shown = false;
-	void UpdateWatermarkVisibility();
 	void UpdateWatermarkIndicator();
 
 	// every audio service decoded at once, all the time: Dynamic Label, slides and audio format -

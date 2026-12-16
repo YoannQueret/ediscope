@@ -80,7 +80,7 @@ signals:
 // the icons of the bar of the "everything in one window" mode, drawn (as the theme's other icons):
 // in the secondary text colour, in the accent colour when its page is the one shown
 namespace EDIScopeQtToolIcon {
-	enum class Kind {HOME, STATIONS, LINKS, RDNS, SPI, ANNOUNCEMENTS, MNSC, FIG, MARGIN, WATERMARK};
+	enum class Kind {HOME, STATIONS, LINKS, RDNS, SPI, ANNOUNCEMENTS, MNSC, FIG, MARGIN};
 
 	QIcon Make(Kind kind, int size, const QColor& color_off, const QColor& color_on);
 

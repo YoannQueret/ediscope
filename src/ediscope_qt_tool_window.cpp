@@ -205,18 +205,6 @@ static void DrawToolIcon(QPainter& painter, EDIScopeQtToolIcon::Kind kind, const
 		QPointF line[] = {{6, 17}, {10, 9}, {14, 14}, {20, 5}};
 		painter.drawPolyline(line, 4);
 		break; }
-	case Kind::WATERMARK: {
-		// an audio wave, and the code hidden in it below
-		QPainterPath wave;
-		wave.moveTo(3, 8);
-		wave.cubicTo(5.5, 1.5, 7, 1.5, 9, 8);
-		wave.cubicTo(11, 14.5, 12.5, 14.5, 15, 8);
-		wave.cubicTo(17, 1.5, 18.5, 1.5, 21, 8);
-		painter.drawPath(wave);
-		const double bars[][2] = {{4, 4.5}, {7.5, 2.5}, {11, 4.5}, {14.5, 2.5}, {18, 4.5}};
-		for(const auto& bar : bars)
-			painter.drawLine(QPointF(bar[0] + 1, 20.5 - bar[1]), QPointF(bar[0] + 1, 20.5));
-		break; }
 	}
 }
 

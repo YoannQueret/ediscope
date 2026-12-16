@@ -8,7 +8,7 @@ EDIScope and is not distributed with it. This document is the contract between t
 
 Settings > Settings... > **Watermark** tab, **Decoder program**: the path of the decoder executable.
 When the path is empty (the default), EDIScope never starts anything and shows no watermark
-information at all: no status bar indicator, no Tools > Watermark entry, no toolbar shortcut.
+information at all: no status bar indicator, no Watermark window.
 
 When a path is set, EDIScope first checks it, at startup and when the settings are saved (again if
 the check failed): it starts the program as for a 48 kHz stereo stream and expects a `hello` of a
@@ -23,8 +23,9 @@ With a decoder set, EDIScope shows what it reports:
 - in the status bar, while a service plays: `WM:` and the ID, with the state as a shape and a
   colour - a check mark (watermark present), a triangle (present, but weak, inverted polarity,
   phase rotated by more than 45° or audio clock drift above 100 ppm), a cross in an octagon (no
-  watermark found, or the decoder failed), a pause sign (starting, searching). A click opens:
-- the **Watermark** window (Tools menu): the ID, the time it carries and the offset to the PC
+  watermark found, or the decoder failed), a pause sign (starting, searching). A click on it opens
+  (and it is the only way to open it, as for the EDI margin):
+- the **Watermark** window: the ID, the time it carries and the offset to the PC
   clock, the level, polarity, phase and drift, the level over the last 5 minutes, every message
   decoded, and the decoder's own messages (standard error).
 

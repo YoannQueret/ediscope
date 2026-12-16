@@ -849,6 +849,7 @@ EDIScopeQtWatermarkWindow::EDIScopeQtWatermarkWindow(QWidget *main_window, EDISc
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
 	connect(buttons, &QDialogButtonBox::rejected, this, &EDIScopeQtToolWindow::Dismiss);
 	layout->addWidget(buttons);
+	AddBackButton(layout);	// as a page: back to the one it was opened from
 
 	// what changes on every event, but also with time (ages, the graph moving on): refreshed
 	// twice a second, while shown
