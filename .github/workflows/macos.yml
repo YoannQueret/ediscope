@@ -1,6 +1,6 @@
 # macOS build: a disk image with EDIScope.app for Apple Silicon - Qt and every library it needs
-# inside (macdeployqt) - on every tag, for the release (see release.yml), or by hand from the
-# Actions tab (the disk image: an artifact of the run). Not signed with an Apple Developer ID
+# inside (macdeployqt) - by hand only, from the Actions tab (the disk image: an artifact of the
+# run; not part of the releases). Not signed with an Apple Developer ID
 # (signed ad hoc only): on its first launch, macOS blocks it until allowed in System Settings >
 # Privacy & Security. The libraries come from Homebrew, built for the runner's macOS: the app
 # needs that version (15) or a later one. No Intel build: Homebrew no longer provides its packages
@@ -8,7 +8,6 @@
 name: macOS build
 
 on:
-  workflow_call:      # from release.yml, on every tag
   workflow_dispatch:
 
 permissions:
