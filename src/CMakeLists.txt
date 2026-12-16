@@ -57,6 +57,7 @@ set(ediscope_qt_sources
     ediscope_qt_image_archive.cpp
     ediscope_qt_margin.cpp
     ediscope_qt_history_axis.cpp
+    ediscope_qt_watermark.cpp
     )
 
 # resolv: res_query()/ns_*() used by radiodns.cpp for raw CNAME/SRV DNS record lookups - on

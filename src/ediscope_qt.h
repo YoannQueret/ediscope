@@ -59,6 +59,7 @@
 #include "ediscope_qt_fig.h"
 #include "ediscope_qt_announcements.h"
 #include "ediscope_qt_mnsc.h"
+#include "ediscope_qt_watermark.h"
 #include "ediscope_qt_stations.h"
 #include "ediscope_qt_tool_window.h"
 #include "ediscope_qt_pad.h"
@@ -272,6 +273,23 @@ private:
 	QAction *action_mnsc;
 	EDIScopeQtMNSCWindow *mnsc_window;
 	void OnMNSCToggled(bool checked);
+
+	// the audio watermark of the service played, decoded by an external program set in the
+	// settings (see doc/watermark-decoder.md) - without one, nothing of it is shown, nor started:
+	// no indicator in the status bar, no window
+	EDIScopeQtWatermarkDecoder *watermark_decoder;
+	QPushButton *btn_wm;
+	QAction *action_wm;
+	EDIScopeQtWatermarkWindow *wm_window;
+	QWidget *wm_block;				// the status bar indicator: its icon and text, as one (one tooltip, one click)
+	QLabel *wm_icon;
+	QLabel *status_wm;
+	void OnWatermarkToggled(bool checked);
+	// the program set: checked first - shown, or not at all, as it passed its check or not
+	void ApplyWatermarkProgram(const QString& program);
+	bool wm_shown = false;
+	void UpdateWatermarkVisibility();
+	void UpdateWatermarkIndicator();
 
 	// every audio service decoded at once, all the time: Dynamic Label, slides and audio format -
 	// their audio (level) only while the window is open

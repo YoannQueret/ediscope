@@ -31,6 +31,7 @@ EnsemblePlayer::EnsemblePlayer(AudioOutputType audio_output_type, bool disable_i
 
 	dec = nullptr;
 	subchannel_monitor = nullptr;
+	audio_tap = nullptr;
 	out = nullptr;
 	audio_channels = 1;
 	audio_samplerate = 0;
@@ -114,6 +115,11 @@ void EnsemblePlayer::SetSubchannelMonitor(SubchannelMonitor *monitor) {
 	subchannel_monitor = monitor;
 }
 
+void EnsemblePlayer::SetAudioTap(AudioTap *tap) {
+	std::lock_guard<std::mutex> lock(audio_tap_mutex);
+	audio_tap = tap;
+}
+
 void EnsemblePlayer::FeedDataSinks(int subchid, const uint8_t *data, size_t len) {
 	std::map<int,SubchannelSink*>::const_iterator sink_it = data_sinks.find(subchid);
 	if(sink_it != data_sinks.end() && sink_it->second)
@@ -176,11 +182,23 @@ void EnsemblePlayer::StartAudio(int samplerate, int channels) {
 	spectrum_analyzer.Reset();
 	if(out)
 		out->StartAudio(samplerate, channels);
+
+	if(reporting_enabled) {
+		std::lock_guard<std::mutex> lock(audio_tap_mutex);
+		if(audio_tap)
+			audio_tap->TapStartAudio(samplerate, channels);
+	}
 }
 
 void EnsemblePlayer::PutAudio(const uint8_t *data, size_t len) {
 	if(out)
 		out->PutAudio(data, len);
+
+	if(reporting_enabled) {
+		std::lock_guard<std::mutex> lock(audio_tap_mutex);
+		if(audio_tap)
+			audio_tap->TapPutAudio((const int16_t*) data, len / sizeof(int16_t));
+	}
 
 	// derive a per-channel dBFS peak level from the signed 16bit interleaved PCM samples, for the level meter
 	if(reporting_enabled && observer) {

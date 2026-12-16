@@ -121,6 +121,8 @@ QStatusBar { background: @bar_bg@; color: @text_secondary@; border-top: 1px soli
 QStatusBar::item { border: none; }
 QStatusBar QLabel { padding: 0 8px; }
 QStatusBar QLabel#marginLabel { padding: 0 0 0 8px; }
+QStatusBar QLabel#wmIcon { padding: 0; }
+QStatusBar QLabel#wmLabel { padding: 0 8px 0 0; }
 
 QFrame#panel { background: @panel_bg@; border: 1px solid @border@; border-radius: 10px; }
 QFrame#panelHead { background: transparent; border: none; border-bottom: 1px solid @border@; }

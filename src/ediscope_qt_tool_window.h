@@ -80,13 +80,19 @@ signals:
 // the icons of the bar of the "everything in one window" mode, drawn (as the theme's other icons):
 // in the secondary text colour, in the accent colour when its page is the one shown
 namespace EDIScopeQtToolIcon {
-	enum class Kind {HOME, STATIONS, LINKS, RDNS, SPI, ANNOUNCEMENTS, MNSC, FIG, MARGIN};
+	enum class Kind {HOME, STATIONS, LINKS, RDNS, SPI, ANNOUNCEMENTS, MNSC, FIG, MARGIN, WATERMARK};
 
 	QIcon Make(Kind kind, int size, const QColor& color_off, const QColor& color_on);
 
 	// a warning (e.g. a PAD conformance fault): a filled triangle with an exclamation mark, in the
 	// theme's warning colour - the shape tells it, not just the colour
 	QPixmap Warning(int size);
+
+	// a state, told by its shape as much as by its colour: OK a check mark in a circle (the theme's
+	// OK colour), WARNING the triangle above, ERROR a cross in an octagon (error colour), OFF a
+	// pause sign in a circle (muted text colour)
+	enum class StateKind {OK, WARNING, ERROR, OFF};
+	QPixmap State(StateKind kind, int size);
 }
 
 #endif /* EDISCOPE_QT_TOOL_WINDOW_H_ */

@@ -137,6 +137,21 @@ public:
 };
 
 
+// --- AudioTap -----------------------------------------------------------------
+// receives the selected service's decoded audio, as it is played - e.g. an external analysis
+// program fed with it (see EDIScopeQtWatermarkDecoder). Called on the thread that decodes the
+// frames: it must return quickly
+class AudioTap {
+public:
+	virtual ~AudioTap() {}
+
+	// a new audio stream starts (new service, or its format changed)
+	virtual void TapStartAudio(int samplerate, int channels) = 0;
+	// signed 16 bit samples, channels interleaved
+	virtual void TapPutAudio(const int16_t *samples, size_t count) = 0;
+};
+
+
 // --- EnsemblePlayer -----------------------------------------------------------------
 class EnsemblePlayer : SubchannelSinkObserver, UntouchedStreamConsumer {
 protected:
@@ -162,6 +177,8 @@ protected:
 	void FeedDataSinks(int subchid, const uint8_t *data, size_t len);	// data_sinks_mutex must be locked
 
 	AudioOutput *out;
+	std::mutex audio_tap_mutex;
+	AudioTap *audio_tap;	// nullptr: none; not owned
 	int audio_channels;
 	int audio_samplerate;
 	AudioSpectrumAnalyzer spectrum_analyzer;
@@ -242,6 +259,8 @@ public:
 	void RemoveDataSink(int subchid);
 	// nullptr: none; not owned - once this returns, the previous monitor is no longer fed
 	void SetSubchannelMonitor(SubchannelMonitor *monitor);
+	// nullptr: none; not owned - once this returns, the previous tap is no longer fed
+	void SetAudioTap(AudioTap *tap);
 
 	std::string GetUntouchedStreamFileExtension() {return dec ? dec->GetUntouchedStreamFileExtension() : "";}
 	void AddUntouchedStreamConsumer(UntouchedStreamConsumer* consumer) {if(dec) dec->AddUntouchedStreamConsumer(consumer);};

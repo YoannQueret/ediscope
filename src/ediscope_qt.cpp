@@ -261,6 +261,9 @@ EDIScopeQt::EDIScopeQt(EDIScopeQtOptions options) :
 	stations_monitor = new StationsMonitor(options.loose, this);
 	stations_monitor->Start();
 	ensemble_player->SetSubchannelMonitor(stations_monitor);
+	// fed the audio played - started only once a program is set (see ApplyWatermarkProgram)
+	watermark_decoder = new EDIScopeQtWatermarkDecoder(this);
+	ensemble_player->SetAudioTap(watermark_decoder);
 
 	image_archive.SetSettings(EDIScopeQtImageArchive::Load(this->options.recordings_path));
 
@@ -325,6 +328,7 @@ EDIScopeQt::~EDIScopeQt() {
 	delete fig_window;
 	delete ann_window;
 	delete mnsc_window;
+	delete wm_window;
 	delete stations_window;
 	delete margin_window;
 	delete pad_window;
@@ -342,7 +346,8 @@ EDIScopeQt::~EDIScopeQt() {
 
 	delete ensemble_player;
 
-	// the player (which fed it) is gone already
+	// the player (which fed them) is gone already
+	delete watermark_decoder;	// its program stopped
 	delete stations_monitor;
 	delete spi_demux;
 	delete spi_mot_decoder;
@@ -380,6 +385,9 @@ void EDIScopeQt::InitMenus() {
 	action_fig->setCheckable(true);
 	action_stations = menu_tools->addAction("S&tations");
 	action_stations->setCheckable(true);
+	action_wm = menu_tools->addAction("&Watermark");
+	action_wm->setCheckable(true);
+	action_wm->setVisible(false);	// only with a decoder program set (see ApplyWatermarkProgram)
 
 	QMenu *menu_record = menuBar()->addMenu("&Record");
 	action_record_service = menu_record->addAction("Record current &service", this, &EDIScopeQt::StartServiceRecording);
@@ -530,6 +538,14 @@ QWidget* EDIScopeQt::InitToolBar() {
 	connect(btn_stations, &QPushButton::toggled, action_stations, &QAction::setChecked);
 	connect(action_stations, &QAction::triggered, btn_stations, &QPushButton::setChecked);
 	shortcut_actions["stations"] = toolbar->addWidget(btn_stations);
+
+	btn_wm = new QPushButton("Watermark", toolbar);
+	btn_wm->setCheckable(true);
+	btn_wm->setToolTip("The audio watermark of the service played (audience measurement), from the external decoder set in the settings");
+	connect(btn_wm, &QPushButton::toggled, this, &EDIScopeQt::OnWatermarkToggled);
+	connect(btn_wm, &QPushButton::toggled, action_wm, &QAction::setChecked);
+	connect(action_wm, &QAction::triggered, btn_wm, &QPushButton::setChecked);
+	shortcut_actions["wm"] = toolbar->addWidget(btn_wm);
 	ApplyToolbarShortcuts();
 
 	QWidget *spacer = new QWidget(toolbar);
@@ -791,6 +807,10 @@ void EDIScopeQt::InitWidgets() {
 	mnsc_window = new EDIScopeQtMNSCWindow(this);
 	connect(mnsc_window, &EDIScopeQtMNSCWindow::Closed, this, [this]() {btn_mnsc->setChecked(false);});
 
+	wm_window = new EDIScopeQtWatermarkWindow(this, watermark_decoder);
+	connect(wm_window, &EDIScopeQtWatermarkWindow::Closed, this, [this]() {btn_wm->setChecked(false);});
+	connect(watermark_decoder, &EDIScopeQtWatermarkDecoder::Changed, this, &EDIScopeQt::UpdateWatermarkIndicator);
+
 	stations_window = new EDIScopeQtStationsWindow(this, stations_monitor);
 	connect(stations_window, &EDIScopeQtStationsWindow::Closed, this, [this]() {btn_stations->setChecked(false);});
 	connect(stations_window, &EDIScopeQtStationsWindow::StationClicked, this, [this](int sid) {
@@ -884,6 +904,22 @@ void EDIScopeQt::InitWidgets() {
 	margin_block->setCursor(Qt::PointingHandCursor);
 	EDIScopeQtIconButton::MakeHoverBlock(margin_block);
 	margin_block->hide();	// until there is a margin
+
+	// the watermark: its state icon and what it found, as one block - a click opens its window
+	wm_block = new QWidget(this);
+	QHBoxLayout *wm_layout = new QHBoxLayout(wm_block);
+	wm_layout->setContentsMargins(8, 0, 0, 0);	// as the other items' padding (none on the icon itself, see the style sheet)
+	wm_layout->setSpacing(6);
+	wm_icon = new QLabel(wm_block);
+	wm_icon->setObjectName("wmIcon");
+	wm_icon->setFixedSize(16, 16);
+	status_wm = new QLabel(wm_block);
+	status_wm->setObjectName("wmLabel");
+	status_wm->setFont(mono);
+	wm_layout->addWidget(wm_icon);
+	wm_layout->addWidget(status_wm);
+	wm_block->setCursor(Qt::PointingHandCursor);
+	wm_block->hide();	// only with a decoder program set, and a service played
 	// a click on the services title: everything about the ensemble (see ShowEnsembleInfo)
 	panel_services->TitleBox()->setCursor(Qt::PointingHandCursor);
 	status_asu->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -896,6 +932,7 @@ void EDIScopeQt::InitWidgets() {
 	// dialog its click opens - its label is still kept up to date, hidden, for that dialog
 	status_ensemble->hide();
 	statusBar()->addWidget(margin_block);
+	statusBar()->addWidget(wm_block);
 	statusBar()->addPermanentWidget(progress_position);
 	// the ensemble's date/time, always in view (left of the FIB CRC errors) - once it is known
 	statusBar()->addPermanentWidget(status_datetime);
@@ -906,6 +943,7 @@ void EDIScopeQt::InitWidgets() {
 	status_fib->setToolTip("FIBs discarded because of a wrong CRC since the source was (re)started");
 	UpdateEnsembleDisplay();
 	UpdateCUBar();
+	ApplyWatermarkProgram(QSettings().value("watermark/decoder").toString());
 
 	resize(1500, 980);
 }
@@ -1203,6 +1241,9 @@ void EDIScopeQt::SetService(const LISTED_SERVICE& service) {
 			UpdateRecStatus(!service.IsNone());
 		}
 
+		// the watermark decoder: a new one for the new service, started with its audio
+		watermark_decoder->SetService(service.IsNone() ? QString() : QString::fromStdString(FICDecoder::ConvertLabelToUTF8(service.label, nullptr)));
+
 		// start playback of new service
 		ensemble_player->SetAudioService(service.audio_service);
 		if(options.rec_prebuffer_size_s > 0)
@@ -1437,6 +1478,7 @@ void EDIScopeQt::EnsureEnsemblePlayer(const std::string& format) {
 		ensemble_player = new EDIPlayer(audio_output_type, options.disable_int_catch_up, this);
 
 	ensemble_player->SetSubchannelMonitor(stations_monitor);
+	ensemble_player->SetAudioTap(watermark_decoder);
 
 	// preserve mute/volume across the swap
 	slider_volume->setEnabled(ensemble_player->HasAudioVolumeControl());
@@ -1532,6 +1574,7 @@ void EDIScopeQt::StopEnsembleSource() {
 	oe_asw_clusters.clear();
 	ann_window->Clear();
 	mnsc_window->Clear();
+	watermark_decoder->SetService(QString());
 	stations_window->Clear();	// no frame is being decoded any more (see Flush above)
 	known_subchannels.clear();
 	known_data_service_sids.clear();
@@ -2061,7 +2104,8 @@ void EDIScopeQt::ShowSettings() {
 	QStringList current = ToolbarShortcuts();
 	std::vector<std::pair<QString, QCheckBox*>> boxes;
 	for(const std::pair<const char*, const char*>& tool : std::vector<std::pair<const char*, const char*>>{
-			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"}}) {
+			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"},
+			{"wm", "Watermark (with a working decoder)"}}) {
 		QCheckBox *box = new QCheckBox(tool.second, &dialog);
 		box->setChecked(current.contains(tool.first));
 		layout->addWidget(box);
@@ -2143,6 +2187,93 @@ void EDIScopeQt::ShowSettings() {
 	layout->addWidget(images_note);
 	layout->addStretch(1);
 
+	// --- Watermark
+	layout = add_tab("Watermark");
+
+	QLabel *wm_title = new QLabel("Decoder program", &dialog);
+	wm_title->setStyleSheet("font-weight: 600;");
+	layout->addWidget(wm_title);
+	QHBoxLayout *wm_layout = new QHBoxLayout();
+	QLineEdit *wm_edit = new QLineEdit(watermark_decoder->Program(), &dialog);
+	wm_edit->setFont(EDIScopeQtTheme::MonoFont());
+	wm_edit->setPlaceholderText("none");
+	wm_edit->setClearButtonEnabled(true);
+	QPushButton *wm_browse = new QPushButton("Browse...", &dialog);
+	connect(wm_browse, &QPushButton::clicked, &dialog, [&dialog, wm_edit]() {
+		QString file = QFileDialog::getOpenFileName(&dialog, "Watermark decoder program", QFileInfo(wm_edit->text()).absolutePath());
+		if(!file.isEmpty())
+			wm_edit->setText(QDir::toNativeSeparators(file));
+	});
+	wm_layout->addWidget(wm_edit, 1);
+	wm_layout->addWidget(wm_browse);
+	layout->addLayout(wm_layout);
+	// what is wrong with the file given, as it is typed
+	QHBoxLayout *wm_check_layout = new QHBoxLayout();
+	wm_check_layout->setSpacing(6);
+	QLabel *wm_check_icon = new QLabel(&dialog);
+	wm_check_icon->setFixedSize(16, 16);
+	QLabel *wm_check = new QLabel(&dialog);
+	wm_check->setWordWrap(true);
+	wm_check_layout->addWidget(wm_check_icon, 0, Qt::AlignTop);
+	wm_check_layout->addWidget(wm_check, 1);
+	layout->addLayout(wm_check_layout);
+	// checked as typed (a moment after the last key): the file, then whether it answers as a
+	// decoder must (see EDIScopeQtWatermarkProbe) - the program set already: its own check's result
+	using K = EDIScopeQtToolIcon::StateKind;
+	auto show_check = [wm_check, wm_check_icon](K kind, const QString& text) {
+		wm_check_icon->setPixmap(EDIScopeQtToolIcon::State(kind, 16));
+		wm_check->setText(text);
+		EDIScopeQtTheme::SetRole(wm_check, kind == K::ERROR ? "error" : kind == K::OK ? "ok" : "muted");
+	};
+	auto show_result = [show_check](bool ok, const QString& text) {
+		if(ok)
+			show_check(K::OK, "Answers as expected: " + text);
+		else
+			show_check(K::ERROR, text + ". Nothing about the watermark is shown.");
+	};
+	EDIScopeQtWatermarkProbe *wm_probe = new EDIScopeQtWatermarkProbe(&dialog);
+	QTimer *wm_probe_delay = new QTimer(&dialog);
+	wm_probe_delay->setSingleShot(true);
+	wm_probe_delay->setInterval(400);
+	connect(wm_probe_delay, &QTimer::timeout, &dialog, [wm_edit, wm_probe]() {wm_probe->Start(wm_edit->text().trimmed());});
+	auto check_wm = [this, wm_edit, wm_probe, wm_probe_delay, show_check, show_result]() {
+		wm_probe_delay->stop();
+		wm_probe->Cancel();
+		QString path = wm_edit->text().trimmed();
+		QFileInfo info(path);
+		if(path.isEmpty())
+			show_check(K::OFF, "No decoder: nothing is started, and no watermark information is shown.");
+		else if(!info.exists())
+			show_result(false, "This file doesn't exist");
+		else if(!info.isFile() || !info.isExecutable())
+			show_result(false, "This file isn't a program (not executable)");
+		else if(path == watermark_decoder->Program() && !watermark_decoder->IsChecking() && !watermark_decoder->CheckText().isEmpty())
+			show_result(watermark_decoder->IsEnabled(), watermark_decoder->CheckText());
+		else {
+			show_check(K::OFF, "Checking...");
+			if(path != watermark_decoder->Program())
+				wm_probe_delay->start();
+			// else: the program set, its check still running - its result comes (Changed)
+		}
+	};
+	connect(wm_probe, &EDIScopeQtWatermarkProbe::Finished, &dialog, [wm_edit, wm_probe_delay, show_result](bool ok, const QString& text) {
+		if(!wm_probe_delay->isActive())	// not for a path typed since
+			show_result(ok, text);
+	});
+	connect(watermark_decoder, &EDIScopeQtWatermarkDecoder::Changed, &dialog, [this, wm_edit, check_wm]() {
+		if(wm_edit->text().trimmed() == watermark_decoder->Program() && !watermark_decoder->IsChecking())
+			check_wm();
+	});
+	connect(wm_edit, &QLineEdit::textChanged, &dialog, check_wm);
+	check_wm();
+	QLabel *wm_note = new QLabel("An external program, not part of EDIScope, that decodes the audio watermark (audience measurement) "
+			"of the service played: EDIScope feeds it the audio and shows what it finds - in the status bar, and in the Watermark "
+			"window (Tools menu). How such a program works with EDIScope is described in doc/watermark-decoder.md.", &dialog);
+	wm_note->setWordWrap(true);
+	EDIScopeQtTheme::SetRole(wm_note, "muted");
+	layout->addWidget(wm_note);
+	layout->addStretch(1);
+
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -2159,6 +2290,9 @@ void EDIScopeQt::ShowSettings() {
 	}
 
 	settings.setValue("update/check", update_check->isChecked());
+
+	QString wm_program = wm_edit->text().trimmed();
+	settings.setValue("watermark/decoder", wm_program);
 
 	images.path = images_folder_edit->text().trimmed();
 	images.slideshow = images_slideshow->isChecked();
@@ -2180,6 +2314,7 @@ void EDIScopeQt::ShowSettings() {
 			shortcuts << b.first;
 	settings.setValue("toolbar/shortcuts", shortcuts);
 	ApplyToolbarShortcuts();
+	ApplyWatermarkProgram(wm_program);
 
 	settings.setValue("appearance/one_window", one_window_check->isChecked());
 	if(one_window_check->isChecked() != one_window)
@@ -2207,6 +2342,8 @@ void EDIScopeQt::ApplyTheme(EDIScopeQtTheme::Theme theme) {
 	fig_window->ApplyTheme();
 	ann_window->ApplyTheme();
 	mnsc_window->ApplyTheme();
+	wm_window->ApplyTheme();
+	UpdateWatermarkIndicator();
 	stations_window->ApplyTheme();
 	UpdateSideBarIcons();
 }
@@ -2221,6 +2358,9 @@ QStringList EDIScopeQt::ToolbarShortcuts() {
 void EDIScopeQt::ApplyToolbarShortcuts() {
 	// none in the one-window mode: the bar on the left has every tool
 	QStringList shortcuts = one_window ? QStringList() : ToolbarShortcuts();
+	// the watermark's: only with a decoder program set
+	if(!watermark_decoder->IsEnabled())
+		shortcuts.removeAll("wm");
 	bool any = false;
 	for(const std::pair<const QString, QAction*>& kv : shortcut_actions) {
 		kv.second->setVisible(shortcuts.contains(kv.first));
@@ -2258,6 +2398,7 @@ void EDIScopeQt::InitSideBar() {
 		{nullptr, ann_window, btn_ann, Kind::ANNOUNCEMENTS},
 		{nullptr, mnsc_window, btn_mnsc, Kind::MNSC},
 		{nullptr, fig_window, btn_fig, Kind::FIG},
+		{nullptr, wm_window, btn_wm, Kind::WATERMARK},
 	};
 	QActionGroup *group = new QActionGroup(side_bar);
 	group->setExclusive(true);
@@ -2283,6 +2424,10 @@ void EDIScopeQt::InitSideBar() {
 			UpdateSideBar();	// e.g. the page already shown clicked again: still checked
 		});
 	}
+	// the watermark's: only with a decoder that passed its check (see UpdateWatermarkVisibility)
+	for(const SIDE_ENTRY& entry : side_entries)
+		if(entry.window == wm_window)
+			entry.action->setVisible(false);
 	UpdateSideBarIcons();
 	UpdateSideBar();
 }
@@ -2770,6 +2915,73 @@ void EDIScopeQt::OnMNSCToggled(bool checked) {
 	ShowToolWindow(mnsc_window);
 }
 
+// --- watermark -----------------------------------------------------------------
+void EDIScopeQt::OnWatermarkToggled(bool checked) {
+	if(!checked) {
+		HideToolWindow(wm_window);
+		return;
+	}
+	ShowToolWindow(wm_window);
+}
+
+void EDIScopeQt::ApplyWatermarkProgram(const QString& program) {
+	watermark_decoder->SetProgram(program);	// its check's result: Changed
+	UpdateWatermarkVisibility();
+	UpdateWatermarkIndicator();
+}
+
+void EDIScopeQt::UpdateWatermarkVisibility() {
+	// nothing of it without a program that passed its check: no Tools menu entry, no shortcut, no
+	// icon in the side bar (nor indicator, see UpdateWatermarkIndicator)
+	bool enabled = watermark_decoder->IsEnabled();
+	if(enabled == wm_shown)
+		return;
+	wm_shown = enabled;
+	if(!enabled && (btn_wm->isChecked() || wm_window->isVisible()))
+		wm_window->Dismiss();
+	action_wm->setVisible(enabled);
+	for(const SIDE_ENTRY& entry : side_entries)
+		if(entry.window == wm_window)
+			entry.action->setVisible(enabled);
+	ApplyToolbarShortcuts();
+}
+
+void EDIScopeQt::UpdateWatermarkIndicator() {
+	UpdateWatermarkVisibility();
+
+	using State = EDIScopeQtWatermarkDecoder::State;
+	const State state = watermark_decoder->GetState();
+	if(!watermark_decoder->IsEnabled() || state == State::IDLE) {
+		wm_block->hide();
+		return;
+	}
+
+	const EDIScopeQtWatermarkDecoder::FRAME *last = watermark_decoder->LastFrame();
+	QString text;
+	switch(state) {
+	case State::OK:		text = last ? last->id_text : QString("present"); break;
+	case State::WEAK:	text = (last ? last->id_text + " " : QString()) + "(weak)"; break;
+	default:			text = watermark_decoder->StateText(); break;
+	}
+	status_wm->setText("WM: " + text);
+	wm_icon->setPixmap(EDIScopeQtToolIcon::State(watermark_decoder->Severity(), 16));
+
+	QString tooltip = "Watermark: " + watermark_decoder->StateText();
+	QStringList warnings = watermark_decoder->Warnings();
+	if(!warnings.isEmpty())
+		tooltip += " - " + warnings.join(", ");
+	if(state == State::FAILED && !watermark_decoder->Error().isEmpty())
+		tooltip += "\n" + watermark_decoder->Error();
+	if(last) {
+		tooltip += "\nLast ID decoded: " + last->id_text;
+		if(last->OffsetKnown())
+			tooltip += "\nOffset (PC - watermark): " + EDIScopeQtWatermarkDecoder::OffsetText(last->OffsetMs());
+	}
+	tooltip += "\nClick for details";
+	wm_block->setToolTip(tooltip);
+	wm_block->show();
+}
+
 void EDIScopeQt::MNSCTSCMessage(const MNSC_TSC& tsc) {
 	PostFromEngine([this, tsc]() {mnsc_window->AddTSC(tsc);});
 }
@@ -2940,6 +3152,7 @@ void EDIScopeQt::closeEvent(QCloseEvent *event) {
 	fig_window->hide();
 	ann_window->hide();
 	mnsc_window->hide();
+	wm_window->hide();
 	stations_window->hide();
 	margin_window->hide();
 	pad_window->hide();
@@ -2951,7 +3164,7 @@ bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
 	// and the side bar icons' names, shown as soon as the pointer is on them - as a slide's
 	// popup - and kept up to date while it stays there (e.g. the margin, updated 4 times a second)
 	QWidget *label = nullptr;
-	for(QWidget *instant : std::initializer_list<QWidget*>{status_connection, status_ensemble, status_datetime, margin_block, status_asu, status_fib,
+	for(QWidget *instant : std::initializer_list<QWidget*>{status_connection, status_ensemble, status_datetime, margin_block, wm_block, status_asu, status_fib,
 			panel_services->TitleBox(), panel_dl->TitleBox()})
 		if(watched == instant)
 			label = instant;
@@ -2984,6 +3197,14 @@ bool EDIScopeQt::eventFilter(QObject *watched, QEvent *event) {
 
 	if((watched == status_edi_delay || watched == margin_block) && event->type() == QEvent::MouseButtonRelease) {
 		ShowMarginGraph();
+		return true;
+	}
+
+	if((watched == wm_block || watched == status_wm || watched == wm_icon) && event->type() == QEvent::MouseButtonRelease) {
+		if(btn_wm->isChecked())
+			ShowToolWindow(wm_window);
+		else
+			btn_wm->setChecked(true);	// as from the Tools menu
 		return true;
 	}
 

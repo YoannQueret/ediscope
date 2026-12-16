@@ -18,6 +18,8 @@
 
 #include "ediscope_qt_tool_window.h"
 
+#include <cmath>
+
 #include <QCloseEvent>
 #include <QDialogButtonBox>
 #include <QPainter>
@@ -203,6 +205,18 @@ static void DrawToolIcon(QPainter& painter, EDIScopeQtToolIcon::Kind kind, const
 		QPointF line[] = {{6, 17}, {10, 9}, {14, 14}, {20, 5}};
 		painter.drawPolyline(line, 4);
 		break; }
+	case Kind::WATERMARK: {
+		// an audio wave, and the code hidden in it below
+		QPainterPath wave;
+		wave.moveTo(3, 8);
+		wave.cubicTo(5.5, 1.5, 7, 1.5, 9, 8);
+		wave.cubicTo(11, 14.5, 12.5, 14.5, 15, 8);
+		wave.cubicTo(17, 1.5, 18.5, 1.5, 21, 8);
+		painter.drawPath(wave);
+		const double bars[][2] = {{4, 4.5}, {7.5, 2.5}, {11, 4.5}, {14.5, 2.5}, {18, 4.5}};
+		for(const auto& bar : bars)
+			painter.drawLine(QPointF(bar[0] + 1, 20.5 - bar[1]), QPointF(bar[0] + 1, 20.5));
+		break; }
 	}
 }
 
@@ -232,6 +246,63 @@ QPixmap EDIScopeQtToolIcon::Warning(int size) {
 	painter.setBrush(Qt::black);
 	painter.drawRoundedRect(QRectF(10.8, 8, 2.4, 7.5), 1.2, 1.2);
 	painter.drawEllipse(QPointF(12, 18), 1.4, 1.4);
+	return pm;
+}
+
+QPixmap EDIScopeQtToolIcon::State(StateKind kind, int size) {
+	if(kind == StateKind::WARNING)
+		return Warning(size);
+
+	const qreal ratio = 2;	// sharp on a high-density screen too
+	QPixmap pm(QSize(size, size) * ratio);
+	pm.setDevicePixelRatio(ratio);
+	pm.fill(Qt::transparent);
+	QPainter painter(&pm);
+	painter.setRenderHint(QPainter::Antialiasing, true);
+	painter.scale(size / 24.0, size / 24.0);
+
+	// drawn in a 24 x 24 box: the shape filled, its mark cut out of it - or, OFF, outlined
+	switch(kind) {
+	case StateKind::OK: {
+		painter.setPen(Qt::NoPen);
+		painter.setBrush(EDIScopeQtTheme::ok);
+		painter.drawEllipse(QPointF(12, 12), 10.5, 10.5);
+		painter.setCompositionMode(QPainter::CompositionMode_Clear);
+		QPen pen(Qt::black, 2.6);
+		pen.setCapStyle(Qt::RoundCap);
+		pen.setJoinStyle(Qt::RoundJoin);
+		painter.setPen(pen);
+		painter.setBrush(Qt::NoBrush);
+		QPointF check[] = {{7, 12.5}, {10.5, 16}, {17, 8.5}};
+		painter.drawPolyline(check, 3);
+		break; }
+	case StateKind::ERROR: {
+		QPolygonF octagon;
+		for(int i = 0; i < 8; i++) {
+			double a = (22.5 + 45 * i) * 3.14159265358979 / 180;
+			octagon << QPointF(12 + 11 * std::cos(a), 12 + 11 * std::sin(a));
+		}
+		painter.setPen(Qt::NoPen);
+		painter.setBrush(EDIScopeQtTheme::error);
+		painter.drawPolygon(octagon);
+		painter.setCompositionMode(QPainter::CompositionMode_Clear);
+		QPen pen(Qt::black, 2.6);
+		pen.setCapStyle(Qt::RoundCap);
+		painter.setPen(pen);
+		painter.drawLine(QPointF(8.5, 8.5), QPointF(15.5, 15.5));
+		painter.drawLine(QPointF(15.5, 8.5), QPointF(8.5, 15.5));
+		break; }
+	default: {
+		QPen pen(EDIScopeQtTheme::text_muted, 2);
+		painter.setPen(pen);
+		painter.setBrush(Qt::NoBrush);
+		painter.drawEllipse(QPointF(12, 12), 9.5, 9.5);
+		painter.setPen(Qt::NoPen);
+		painter.setBrush(EDIScopeQtTheme::text_muted);
+		painter.drawRoundedRect(QRectF(8.6, 7.5, 2.4, 9), 0.8, 0.8);
+		painter.drawRoundedRect(QRectF(13, 7.5, 2.4, 9), 0.8, 0.8);
+		break; }
+	}
 	return pm;
 }
 
