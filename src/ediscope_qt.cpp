@@ -58,6 +58,7 @@
 #include <QPointer>
 #include <QStatusBar>
 #include <QStyleHints>
+#include <QTabWidget>
 #include <QToolBar>
 #include <QActionGroup>
 #include <QStyle>
@@ -391,8 +392,10 @@ void EDIScopeQt::InitMenus() {
 	action_stop_recording = menu_record->addAction("S&top recording", this, &EDIScopeQt::StopRecording);
 	menu_record->setToolTipsVisible(true);
 
-	// no sub-menu: opens the settings window right away
-	menuBar()->addAction("&Settings", this, &EDIScopeQt::ShowSettings);
+	QMenu *menu_settings = menuBar()->addMenu("&Settings");
+	QAction *action_settings = menu_settings->addAction("&Settings...", this, &EDIScopeQt::ShowSettings);
+	// kept in this menu on macOS too (not moved to the application menu, which would leave it empty)
+	action_settings->setMenuRole(QAction::NoRole);
 
 	QMenu *menu_help = menuBar()->addMenu("&Help");
 	menu_help->addAction("&About EDIScope", this, &EDIScopeQt::ShowAbout);
@@ -2003,8 +2006,20 @@ void EDIScopeQt::ShowSettings() {
 	QDialog dialog(this);
 	dialog.setWindowTitle("Settings");
 	dialog.setMinimumWidth(520);
-	QVBoxLayout *layout = new QVBoxLayout(&dialog);
-	layout->setSpacing(12);
+	QVBoxLayout *dialog_layout = new QVBoxLayout(&dialog);
+	QTabWidget *tabs = new QTabWidget(&dialog);
+	dialog_layout->addWidget(tabs);
+	// a tab: its settings from the top, one under the other
+	auto add_tab = [tabs](const QString& title) {
+		QWidget *page = new QWidget(tabs);
+		QVBoxLayout *page_layout = new QVBoxLayout(page);
+		page_layout->setSpacing(12);
+		tabs->addTab(page, title);
+		return page_layout;
+	};
+
+	// --- General
+	QVBoxLayout *layout = add_tab("General");
 
 	// theme
 	QLabel *theme_title = new QLabel("Theme", &dialog);
@@ -2034,10 +2049,48 @@ void EDIScopeQt::ShowSettings() {
 	QCheckBox *update_check = new QCheckBox("Check for a new version at startup", &dialog);
 	update_check->setChecked(QSettings().value("update/check", true).toBool());
 	layout->addWidget(update_check);
+	layout->addStretch(1);
+
+	// --- Toolbar
+	layout = add_tab("Toolbar");
+
+	// toolbar shortcuts
+	QLabel *shortcuts_title = new QLabel("Toolbar shortcuts (3 at most)", &dialog);
+	shortcuts_title->setStyleSheet("font-weight: 600;");
+	layout->addWidget(shortcuts_title);
+	QStringList current = ToolbarShortcuts();
+	std::vector<std::pair<QString, QCheckBox*>> boxes;
+	for(const std::pair<const char*, const char*>& tool : std::vector<std::pair<const char*, const char*>>{
+			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"}}) {
+		QCheckBox *box = new QCheckBox(tool.second, &dialog);
+		box->setChecked(current.contains(tool.first));
+		layout->addWidget(box);
+		boxes.emplace_back(tool.first, box);
+	}
+	QLabel *shortcuts_note = new QLabel("None in the one-window mode (General tab): the bar on the left has every tool.", &dialog);
+	shortcuts_note->setWordWrap(true);
+	EDIScopeQtTheme::SetRole(shortcuts_note, "muted");
+	layout->addWidget(shortcuts_note);
+	auto enforce_max = [boxes, one_window_check, shortcuts_note]() {
+		int checked = 0;
+		for(const auto& b : boxes)
+			checked += b.second->isChecked();
+		for(const auto& b : boxes)
+			b.second->setEnabled(!one_window_check->isChecked() && (b.second->isChecked() || checked < 3));
+		shortcuts_note->setVisible(one_window_check->isChecked());
+	};
+	for(const auto& b : boxes)
+		connect(b.second, &QCheckBox::toggled, &dialog, enforce_max);
+	connect(one_window_check, &QCheckBox::toggled, &dialog, enforce_max);
+	enforce_max();
+	layout->addStretch(1);
+
+	// --- Saving
+	layout = add_tab("Saving");
 
 	// recordings folder
 	QLabel *folder_title = new QLabel("Recordings folder", &dialog);
-	folder_title->setStyleSheet("font-weight: 600; margin-top: 6px;");
+	folder_title->setStyleSheet("font-weight: 600;");
 	layout->addWidget(folder_title);
 	QHBoxLayout *folder_layout = new QHBoxLayout();
 	QLineEdit *folder_edit = new QLineEdit(QString::fromStdString(options.recordings_path), &dialog);
@@ -2088,41 +2141,12 @@ void EDIScopeQt::ShowSettings() {
 	images_note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(images_note, "muted");
 	layout->addWidget(images_note);
-
-	// toolbar shortcuts
-	QLabel *shortcuts_title = new QLabel("Toolbar shortcuts (3 at most)", &dialog);
-	shortcuts_title->setStyleSheet("font-weight: 600; margin-top: 6px;");
-	layout->addWidget(shortcuts_title);
-	QStringList current = ToolbarShortcuts();
-	std::vector<std::pair<QString, QCheckBox*>> boxes;
-	for(const std::pair<const char*, const char*>& tool : std::vector<std::pair<const char*, const char*>>{
-			{"links", "Links"}, {"rdns", "RadioDNS"}, {"spi", "SPI / EPG"}, {"ann", "Announcements"}, {"mnsc", "MNSC"}, {"fig", "FIG Analysis"}, {"stations", "Stations"}}) {
-		QCheckBox *box = new QCheckBox(tool.second, &dialog);
-		box->setChecked(current.contains(tool.first));
-		layout->addWidget(box);
-		boxes.emplace_back(tool.first, box);
-	}
-	QLabel *shortcuts_note = new QLabel("None in the one-window mode: the bar on the left has every tool.", &dialog);
-	EDIScopeQtTheme::SetRole(shortcuts_note, "muted");
-	layout->addWidget(shortcuts_note);
-	auto enforce_max = [boxes, one_window_check, shortcuts_note]() {
-		int checked = 0;
-		for(const auto& b : boxes)
-			checked += b.second->isChecked();
-		for(const auto& b : boxes)
-			b.second->setEnabled(!one_window_check->isChecked() && (b.second->isChecked() || checked < 3));
-		shortcuts_note->setVisible(one_window_check->isChecked());
-	};
-	for(const auto& b : boxes)
-		connect(b.second, &QCheckBox::toggled, &dialog, enforce_max);
-	connect(one_window_check, &QCheckBox::toggled, &dialog, enforce_max);
-	enforce_max();
+	layout->addStretch(1);
 
 	QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-	layout->addSpacing(6);
-	layout->addWidget(buttons);
+	dialog_layout->addWidget(buttons);
 
 	if(dialog.exec() != QDialog::Accepted)
 		return;
