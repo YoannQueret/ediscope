@@ -90,14 +90,16 @@ support, and shows why.
 {"type":"frame","sample":1200000,"id":34435,"id_text":"34435 (0x8683)","counter":333001,"time":"2026-12-16T13:45:44.192Z","frames":1}
 ```
 
+A message carries two independently protected fields: the **ID** (with its own parity) and the **timestamp** (with its own parity). They are decoded separately, so a chain that degrades one sub-band (e.g. a notch) can leave the ID readable while the timestamp is not. A `frame` is emitted whenever the ID is decoded; `counter` and `time` are then `null` if the timestamp could not be read.
+
 | Field | Meaning |
 |---|---|
 | `sample` | where the message starts in the input stream |
 | `id` | the identifier carried by the watermark (integer) |
 | `id_text` | how to show it |
-| `counter` | the raw timestamp carried by the watermark (diagnosis) |
-| `time` | the time carried by the watermark at `sample`, ISO 8601 UTC; `null` if the decoder cannot turn it into a time |
-| `frames` | how many messages were combined to decode this one (1: a single message; more for a weak watermark) |
+| `counter` | the raw timestamp carried by the watermark (diagnosis); `null` if the ID was decoded but the timestamp could not be |
+| `time` | the time carried by the watermark at `sample`, ISO 8601 UTC; `null` if the timestamp was not decoded, or the decoder cannot turn it into a time |
+| `frames` | how many messages were combined to decode the ID (1: a single message; more for a weak watermark) |
 
 EDIScope shows the **offset** between the PC clock and `time`: the PC time at `sample` minus `time`.
 It only makes sense if the PC clock is synchronised (NTP).
