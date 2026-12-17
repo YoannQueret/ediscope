@@ -60,6 +60,8 @@ static const int64_t RESTART_RESET_MS = 60 * 1000;
 // how far back a message may be reported (frames combined): the sample/time pairs kept
 static const int64_t CHECKPOINTS_KEPT_MS = 20 * 60 * 1000;
 static const int64_t LEVEL_HISTORY_MS = 5 * 60 * 1000;
+// in WEAK state, how recent a combined message must be to say decoding relies on combining
+static const int64_t WEAK_COMBINE_RECENT_MS = 30 * 1000;
 static const int STDERR_LINES_KEPT = 20;
 static const int LINE_MAX_BYTES = 64 * 1024;
 
@@ -627,8 +629,15 @@ QStringList EDIScopeQtWatermarkDecoder::Warnings() const {
 	QStringList warnings;
 	if(state != State::OK && state != State::WEAK)
 		return warnings;
-	if(state == State::WEAK)
-		warnings << "weak: decoded only by combining messages";
+	if(state == State::WEAK) {
+		// WEAK = present but no clean single decode lately; only claim "combining"
+		// when a combined message was actually reported recently
+		const FRAME* last = frames.empty() ? nullptr : &frames.back();
+		bool combined_recently = last && last->frames > 1
+			&& SystemNowMs() - last->received_ms <= WEAK_COMBINE_RECENT_MS;
+		warnings << (combined_recently ? "weak: decoded only by combining messages"
+			: "weak: present, not decoded yet");
+	}
 	if(status.polarity < 0)
 		warnings << "inverted audio polarity";
 	if(status.phase_known) {
@@ -701,8 +710,9 @@ void EDIScopeQtWatermarkGraph::paintEvent(QPaintEvent* /*event*/) {
 
 	const int marker_lane = 14;
 	const int axis_width = metrics.horizontalAdvance("0.00") + 16;
+	const int title_width = metrics.height() + 4;	// a rotated "Watermark level" label on the far left
 	const int top = metrics.height() + 12 + marker_lane, bottom = metrics.height() + 10, right = 12;
-	const QRect plot(axis_width, top, std::max(50, width() - axis_width - right), std::max(40, height() - top - bottom));
+	const QRect plot(title_width + axis_width, top, std::max(50, width() - title_width - axis_width - right), std::max(40, height() - top - bottom));
 	EDIScopeQtHistoryAxis axis(plot, EDIScopeQtHistoryAxis::FIVE_MINUTES);
 
 	// vertical scale: 0 to the highest level shown (at least 0.1), with a bit of room
@@ -719,9 +729,17 @@ void EDIScopeQtWatermarkGraph::paintEvent(QPaintEvent* /*event*/) {
 		painter.setPen(EDIScopeQtTheme::border);
 		painter.drawLine(QPointF(plot.left(), gy), QPointF(plot.right(), gy));
 		painter.setPen(EDIScopeQtTheme::text_muted);
-		painter.drawText(QRectF(0, gy - metrics.height() / 2.0, plot.left() - 6, metrics.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(v, 'f', 2));
+		painter.drawText(QRectF(title_width, gy - metrics.height() / 2.0, plot.left() - title_width - 6, metrics.height()), Qt::AlignRight | Qt::AlignVCenter, QString::number(v, 'f', 2));
 	}
 	axis.Draw(painter, metrics, width());
+
+	// vertical axis title, read bottom-to-top on the far left
+	painter.save();
+	painter.setPen(EDIScopeQtTheme::text_muted);
+	painter.translate(2 + metrics.ascent(), plot.center().y() + metrics.horizontalAdvance("Watermark level") / 2.0);
+	painter.rotate(-90);
+	painter.drawText(0, 0, "Watermark level");
+	painter.restore();
 
 	// the level: joined from one status to the next, unless apart (no status for a while)
 	QPainterPath line;
