@@ -689,14 +689,15 @@ QString EDIScopeQtWatermarkDecoder::OffsetText(int64_t offset_ms) {
 
 
 // --- EDIScopeQtWatermarkGraph -----------------------------------------------------------------
-EDIScopeQtWatermarkGraph::EDIScopeQtWatermarkGraph(QWidget *parent) : QWidget(parent), now_ms(0) {
+EDIScopeQtWatermarkGraph::EDIScopeQtWatermarkGraph(QWidget *parent) : QWidget(parent), now_ms(0), start_ms(0) {
 	setMinimumHeight(150);
 }
 
-void EDIScopeQtWatermarkGraph::SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms) {
+void EDIScopeQtWatermarkGraph::SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms, int64_t start_ms) {
 	this->history = history;
 	this->markers = markers;
 	this->now_ms = now_ms;
+	this->start_ms = start_ms;
 	update();
 }
 
@@ -740,6 +741,17 @@ void EDIScopeQtWatermarkGraph::paintEvent(QPaintEvent* /*event*/) {
 	painter.rotate(-90);
 	painter.drawText(0, 0, "Watermark level");
 	painter.restore();
+
+	// the analysis start: a vertical line entering at "now" (left) and drifting right as it ages,
+	// gone after 5 minutes - it shows from when the level started being tracked (time to lock)
+	if(start_ms > 0) {
+		int64_t age = now_ms - start_ms;
+		if(age >= 0 && age <= EDIScopeQtHistoryAxis::FIVE_MINUTES.span_ms) {
+			double x = axis.XForAge(age);
+			painter.setPen(QPen(EDIScopeQtTheme::text_muted, 1.0, Qt::DashLine));
+			painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+		}
+	}
 
 	// the level: joined from one status to the next, unless apart (no status for a while)
 	QPainterPath line;
@@ -955,7 +967,7 @@ void EDIScopeQtWatermarkWindow::Refresh() {
 		int64_t played = f.pc_known ? f.pc_ms : f.received_ms;
 		markers.emplace_back(steady_now - (system_now - played), f.frames > 1);
 	}
-	graph->SetData(decoder->LevelHistory(), markers, steady_now);
+	graph->SetData(decoder->LevelHistory(), markers, steady_now, decoder->AnalysisStartMs());
 
 	FillFrames();
 

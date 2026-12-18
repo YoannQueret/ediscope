@@ -2258,7 +2258,7 @@ void EDIScopeQt::ShowSettings() {
 	check_wm();
 	QLabel *wm_note = new QLabel("An external program, not part of EDIScope, that decodes the audio watermark (audience measurement) "
 			"of the service played: EDIScope feeds it the audio and shows what it finds in the status bar - a click there opens "
-			"the Watermark window, with every detail. How such a program works with EDIScope is described in doc/watermark-decoder.md.", &dialog);
+			"the Watermark window, with every detail.", &dialog);
 	wm_note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(wm_note, "muted");
 	layout->addWidget(wm_note);

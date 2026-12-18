@@ -202,6 +202,8 @@ public:
 	const STATUS& Status() const {return status;}
 	const std::deque<FRAME>& Frames() const {return frames;}
 	const level_history_t& LevelHistory() const {return level_history;}
+	// steady clock ms of the current analysis start (set on each process start), 0 while never started
+	int64_t AnalysisStartMs() const {return started_steady_ms;}
 	QString Error() const {return error;}
 	int64_t ErrorMs() const {return error_ms;}
 	QStringList StderrLines() const {return stderr_lines;}
@@ -232,11 +234,12 @@ private:
 	EDIScopeQtWatermarkDecoder::level_history_t history;
 	std::vector<std::pair<int64_t, bool>> markers;	// (steady clock ms, combined)
 	int64_t now_ms;
+	int64_t start_ms;	// steady clock ms of the analysis start, marked by a moving vertical line; 0 none
 protected:
 	void paintEvent(QPaintEvent *event) override;
 public:
 	EDIScopeQtWatermarkGraph(QWidget *parent = nullptr);
-	void SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms);
+	void SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms, int64_t start_ms);
 	QSize sizeHint() const override {return QSize(600, 180);}
 };
 
