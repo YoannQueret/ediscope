@@ -284,7 +284,7 @@ private:
 	QLabel *status_wm;
 	void ShowWatermarkWindow();
 	// the program set: checked first - shown, or not at all, as it passed its check or not
-	void ApplyWatermarkProgram(const QString& program);
+	void ApplyWatermarkProgram(const QString& program, const QString& profile);
 	void UpdateWatermarkIndicator();
 
 	// every audio service decoded at once, all the time: Dynamic Label, slides and audio format -

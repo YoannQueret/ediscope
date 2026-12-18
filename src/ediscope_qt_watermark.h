@@ -39,10 +39,20 @@
 #include "ediscope_qt_tool_window.h"
 
 
+// A profile the decoder offers: a watermark is only found by a decoder set to the profile it was
+// made with, so one has to be chosen. The decoder lists them in its "hello"; EDIScope passes the
+// name back on its command line and shows the key only to help an operator recognise one.
+struct WATERMARK_PROFILE {
+	QString name;
+	uint32_t key = 0;
+	QString Text() const {return QString("%1 (key %2)").arg(name).arg(key);}
+};
+
 // --- EDIScopeQtWatermarkProbe -----------------------------------------------------------------
 // checks that a program is a watermark decoder EDIScope can use: started as for a stream
 // (48 kHz stereo), its first line must be a "hello" of the protocol supported, within 5 s - then
-// it is stopped (its input closed)
+// it is stopped (its input closed). The "hello" is also where the profiles it offers are read, so
+// this runs before one has been chosen
 class EDIScopeQtWatermarkProbe : public QObject {
 	Q_OBJECT
 private:
@@ -50,7 +60,7 @@ private:
 	QTimer timeout;
 	QByteArray stdout_buffer;
 	QString stderr_last;
-	void Finish(bool ok, const QString& text);
+	void Finish(bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles = {});
 	void ReadOutput();
 public:
 	EDIScopeQtWatermarkProbe(QObject *parent = nullptr);
@@ -60,8 +70,8 @@ public:
 	void Cancel();
 	bool IsRunning() const {return process != nullptr;}
 signals:
-	// ok: "ediscope-wm 0.1.0 (protocol 1)" - else what is wrong
-	void Finished(bool ok, const QString& text);
+	// ok: "ediscope-wm 2.0.0 (protocol 2)" and what it offers - else what is wrong
+	void Finished(bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles);
 };
 
 // stops a decoder program: its input closed, killed if it doesn't exit within 2 s - either way
@@ -85,9 +95,7 @@ public:
 
 	struct STATUS {
 		double level = -1;			// 0..1, -1: unknown
-		int polarity = 0;			// 1, -1, 0: unknown
-		bool phase_known = false;
-		double phase_deg = 0;
+		double score = -1;			// the decoder's own measure behind it, its own scale; -1: unknown
 		bool drift_known = false;
 		double drift_ppm = 0;
 	};
@@ -100,13 +108,15 @@ public:
 		int64_t counter;
 		bool time_known;
 		int64_t time_ms;			// the time it carries (ms since the epoch, UTC)
-		int frames;					// messages combined to decode it
+		double score;				// the decoder's measure for this one; -1: unknown
+		bool symbol_ppm_known;
+		double symbol_ppm;			// the symbol rate it was read at, against nominal
 		bool OffsetKnown() const {return pc_known && time_known;}
 		int64_t OffsetMs() const {return pc_ms - time_ms;}
 	};
 	typedef std::deque<std::pair<int64_t, double>> level_history_t;	// (steady clock ms, level), oldest first
 
-	static const int PROTOCOL = 1;			// the interface version supported
+	static const int PROTOCOL = 2;			// the interface version supported
 	static const size_t MAX_FRAMES = 500;	// kept
 private:
 	// --- audio, from the decoding thread ---
@@ -134,8 +144,10 @@ private:
 	enum class Check {NONE, RUNNING, OK, FAILED};
 	Check check;
 	QString check_text;				// the program's name/version, or why the check failed
+	QList<WATERMARK_PROFILE> offered;	// what the program said it can look for, from its check
+	QString profile;				// the one chosen - empty: nothing is decoded
 	EDIScopeQtWatermarkProbe *probe;
-	void CheckDone(bool ok, const QString& text);
+	void CheckDone(bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles);
 	QString service;				// played - empty: none
 	bool waiting_start;				// a stream start expected: audio until then dropped
 	bool stream_known;
@@ -154,6 +166,8 @@ private:
 	QByteArray stderr_buffer;
 	QStringList stderr_lines;
 
+	void BeginAudio();	// take the audio again, as if the stream started now
+	void StopAudio();
 	void StartProcess();
 	void StopProcess();
 	void Fail(const QString& reason, bool restart);
@@ -170,6 +184,7 @@ private:
 	int64_t error_ms;				// system clock
 	QString decoder_name;
 	QString decoder_version;
+	QString decoder_engine;		// what does the decoding inside it, for diagnosis - may be empty
 	int decoder_protocol;
 	STATUS status;
 	std::deque<FRAME> frames;		// oldest first
@@ -192,6 +207,14 @@ public:
 	bool IsChecking() const {return check == Check::RUNNING;}
 	bool CheckFailed() const {return check == Check::FAILED;}
 	QString CheckText() const {return check_text;}
+
+	// The profile looked for: a watermark is only found by the one it was made with, so until it is
+	// chosen nothing is decoded - the program is never started, and no audio is taken. The names
+	// the program offers come from its check, so they are known before anything is chosen.
+	void SetProfile(const QString& profile);
+	QString Profile() const {return profile;}
+	const QList<WATERMARK_PROFILE>& OfferedProfiles() const {return offered;}
+	bool IsReady() const {return check == Check::OK && !profile.isEmpty();}
 
 	// the service played (its label) - empty: none. Its audio's start (TapStartAudio) starts the
 	// program
@@ -232,14 +255,14 @@ class EDIScopeQtWatermarkGraph : public QWidget {
 	Q_OBJECT
 private:
 	EDIScopeQtWatermarkDecoder::level_history_t history;
-	std::vector<std::pair<int64_t, bool>> markers;	// (steady clock ms, combined)
+	std::vector<int64_t> markers;	// steady clock ms of each message decoded
 	int64_t now_ms;
 	int64_t start_ms;	// steady clock ms of the analysis start, marked by a moving vertical line; 0 none
 protected:
 	void paintEvent(QPaintEvent *event) override;
 public:
 	EDIScopeQtWatermarkGraph(QWidget *parent = nullptr);
-	void SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms, int64_t start_ms);
+	void SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<int64_t>& markers, int64_t now_ms, int64_t start_ms);
 	QSize sizeHint() const override {return QSize(600, 180);}
 };
 

@@ -28,6 +28,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
@@ -60,13 +61,12 @@ static const int64_t RESTART_RESET_MS = 60 * 1000;
 // how far back a message may be reported (frames combined): the sample/time pairs kept
 static const int64_t CHECKPOINTS_KEPT_MS = 20 * 60 * 1000;
 static const int64_t LEVEL_HISTORY_MS = 5 * 60 * 1000;
-// in WEAK state, how recent a combined message must be to say decoding relies on combining
-static const int64_t WEAK_COMBINE_RECENT_MS = 30 * 1000;
+// in WEAK state, how recent a message must be to say some are being missed rather than none read
+static const int64_t WEAK_READ_RECENT_MS = 30 * 1000;
 static const int STDERR_LINES_KEPT = 20;
 static const int LINE_MAX_BYTES = 64 * 1024;
 
 // what turns an OK watermark into a warning
-static const double PHASE_WARNING_DEG = 45;
 static const double DRIFT_WARNING_PPM = 100;
 
 
@@ -100,9 +100,22 @@ void EDIScopeQtWatermarkProbe::Cancel() {
 	}
 }
 
-void EDIScopeQtWatermarkProbe::Finish(bool ok, const QString& text) {
+void EDIScopeQtWatermarkProbe::Finish(bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles) {
 	Cancel();
-	emit Finished(ok, text);
+	emit Finished(ok, text, profiles);
+}
+
+// the profiles a "hello" offers, in the order it gives them; those without a name are skipped
+static QList<WATERMARK_PROFILE> ProfilesOf(const QJsonObject& hello) {
+	QList<WATERMARK_PROFILE> profiles;
+	for(const QJsonValue& value : hello.value("profiles").toArray()) {
+		WATERMARK_PROFILE profile;
+		profile.name = value.toObject().value("name").toString();
+		profile.key = (uint32_t) value.toObject().value("key").toDouble();
+		if(!profile.name.isEmpty())
+			profiles.append(profile);
+	}
+	return profiles;
 }
 
 void EDIScopeQtWatermarkProbe::Start(const QString& program) {
@@ -118,7 +131,7 @@ void EDIScopeQtWatermarkProbe::Start(const QString& program) {
 	else if(!info.isFile() || !info.isExecutable())
 		wrong = "This file isn't a program (not executable)";
 	if(!wrong.isEmpty()) {
-		QTimer::singleShot(0, this, [this, wrong]() {emit Finished(false, wrong);});
+		QTimer::singleShot(0, this, [this, wrong]() {emit Finished(false, wrong, {});});
 		return;
 	}
 
@@ -168,7 +181,7 @@ void EDIScopeQtWatermarkProbe::ReadOutput() {
 		if(protocol != EDIScopeQtWatermarkDecoder::PROTOCOL)
 			Finish(false, QString("%1 - EDIScope speaks protocol %2: update one of them").arg(text).arg(EDIScopeQtWatermarkDecoder::PROTOCOL));
 		else
-			Finish(true, text);
+			Finish(true, text, ProfilesOf(hello));
 		return;
 	}
 	if(stdout_buffer.size() > LINE_MAX_BYTES)
@@ -194,7 +207,7 @@ EDIScopeQtWatermarkDecoder::EDIScopeQtWatermarkDecoder(QObject *parent) : QObjec
 
 	restart_timer.setSingleShot(true);
 	connect(&restart_timer, &QTimer::timeout, this, [this]() {
-		if(IsEnabled() && !service.isEmpty() && stream_known && !fatal)
+		if(IsReady() && !service.isEmpty() && stream_known && !fatal)
 			StartProcess();
 	});
 }
@@ -271,7 +284,7 @@ void EDIScopeQtWatermarkDecoder::Drain() {
 			stream_known = true;
 			rate = chunk.rate;
 			channels = std::max(1, chunk.channels);
-			if(service.isEmpty() || program.isEmpty())
+			if(service.isEmpty() || !IsReady())
 				continue;
 			// a new stream: a new program
 			StopProcess();
@@ -311,14 +324,9 @@ void EDIScopeQtWatermarkDecoder::SetProgram(const QString& program) {
 	ResetInfo();
 
 	// nothing taken from the audio until the program passed its check
-	enabled = false;
-	drain_timer.stop();
-	{
-		std::lock_guard<std::mutex> lock(queue_mutex);
-		queue.clear();
-		queued_samples = 0;
-	}
+	StopAudio();
 	check_text.clear();
+	offered.clear();
 	if(program.isEmpty()) {
 		probe->Cancel();
 		check = Check::NONE;
@@ -329,29 +337,66 @@ void EDIScopeQtWatermarkDecoder::SetProgram(const QString& program) {
 	emit Changed();
 }
 
-void EDIScopeQtWatermarkDecoder::CheckDone(bool ok, const QString& text) {
+void EDIScopeQtWatermarkDecoder::StopAudio() {
+	enabled = false;
+	drain_timer.stop();
+	std::lock_guard<std::mutex> lock(queue_mutex);
+	queue.clear();
+	queued_samples = 0;
+}
+
+void EDIScopeQtWatermarkDecoder::BeginAudio() {
+	// a service playing already: its stream decoded from now on, as if it started now
+	{
+		std::lock_guard<std::mutex> lock(queue_mutex);
+		queue.clear();
+		queued_samples = 0;
+		if(queue_rate > 0) {
+			CHUNK chunk;
+			chunk.start = true;
+			chunk.rate = queue_rate;
+			chunk.channels = queue_channels;
+			chunk.pc_ms = SystemNowMs();
+			queue.push_back(std::move(chunk));
+		}
+	}
+	waiting_start = true;
+	stream_known = false;
+	enabled = true;
+	drain_timer.start();
+}
+
+// the profile looked for: the decoder is started again for it, as the interface requires
+void EDIScopeQtWatermarkDecoder::SetProfile(const QString& profile) {
+	if(profile == this->profile)
+		return;
+	StopProcess();
+	restart_timer.stop();
+	restart_delay_s = 1;
+	fatal = false;
+	this->profile = profile;
+	ResetInfo();
+	if(IsReady())
+		BeginAudio();
+	else
+		StopAudio();
+	emit Changed();
+}
+
+void EDIScopeQtWatermarkDecoder::CheckDone(bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles) {
 	check = ok ? Check::OK : Check::FAILED;
 	check_text = text;
-	if(ok) {
-		// a service playing already: its stream decoded from now on, as if it started now
-		{
-			std::lock_guard<std::mutex> lock(queue_mutex);
-			queue.clear();
-			queued_samples = 0;
-			if(queue_rate > 0) {
-				CHUNK chunk;
-				chunk.start = true;
-				chunk.rate = queue_rate;
-				chunk.channels = queue_channels;
-				chunk.pc_ms = SystemNowMs();
-				queue.push_back(std::move(chunk));
-			}
-		}
-		waiting_start = true;
-		stream_known = false;
-		enabled = true;
-		drain_timer.start();
+	offered = ok ? profiles : QList<WATERMARK_PROFILE>();
+	// a profile this program doesn't offer cannot be looked for: it has to be chosen again
+	if(!profile.isEmpty()) {
+		bool known = false;
+		for(const WATERMARK_PROFILE& p : offered)
+			known = known || p.name == profile;
+		if(!known)
+			profile.clear();
 	}
+	if(IsReady())
+		BeginAudio();
 	emit Changed();
 }
 
@@ -393,7 +438,7 @@ void EDIScopeQtWatermarkDecoder::StartProcess() {
 
 	process = new QProcess(this);
 	process->setProgram(program);
-	process->setArguments({"--rate", QString::number(rate), "--channels", QString::number(channels)});
+	process->setArguments({"--profile", profile, "--rate", QString::number(rate), "--channels", QString::number(channels)});
 	connect(process, &QProcess::readyReadStandardOutput, this, &EDIScopeQtWatermarkDecoder::ReadOutput);
 	connect(process, &QProcess::readyReadStandardError, this, &EDIScopeQtWatermarkDecoder::ReadErrors);
 	connect(process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
@@ -453,7 +498,7 @@ void EDIScopeQtWatermarkDecoder::Fail(const QString& reason, bool restart) {
 }
 
 void EDIScopeQtWatermarkDecoder::ScheduleRestart() {
-	if(program.isEmpty() || service.isEmpty() || !stream_known)
+	if(!IsReady() || service.isEmpty() || !stream_known)
 		return;
 	restart_timer.start(restart_delay_s * 1000);
 	restart_delay_s = std::min(RESTART_DELAY_MAX_S, restart_delay_s * 2);
@@ -532,6 +577,10 @@ void EDIScopeQtWatermarkDecoder::HandleEvent(const QByteArray& line) {
 		decoder_name = event.value("name").toString();
 		decoder_version = event.value("version").toString();
 		decoder_protocol = event.value("protocol").toInt();
+		decoder_engine = event.value("engine").toString();
+		QList<WATERMARK_PROFILE> said = ProfilesOf(event);
+		if(!said.isEmpty())
+			offered = said;	// the program may have been replaced since its check
 		if(decoder_protocol != PROTOCOL) {
 			Fail(QString("The decoder speaks protocol %1, EDIScope protocol %2: update one of them").arg(decoder_protocol).arg(PROTOCOL), false);
 			return;
@@ -558,12 +607,8 @@ void EDIScopeQtWatermarkDecoder::HandleEvent(const QByteArray& line) {
 		double v;
 		if(number("level", v))
 			st.level = v;
-		if(number("polarity", v))
-			st.polarity = v < 0 ? -1 : 1;
-		if(number("phase_deg", v)) {
-			st.phase_known = true;
-			st.phase_deg = v;
-		}
+		if(number("score", v))
+			st.score = v;
 		if(number("drift_ppm", v)) {
 			st.drift_known = true;
 			st.drift_ppm = v;
@@ -595,7 +640,9 @@ void EDIScopeQtWatermarkDecoder::HandleEvent(const QByteArray& line) {
 		QDateTime time = QDateTime::fromString(event.value("time").toString(), Qt::ISODateWithMs);
 		frame.time_known = time.isValid();
 		frame.time_ms = frame.time_known ? time.toMSecsSinceEpoch() : 0;
-		frame.frames = number("frames", v) ? std::max(1, (int) v) : 1;
+		frame.score = number("score", v) ? v : -1;
+		frame.symbol_ppm_known = number("symbol_ppm", v);
+		frame.symbol_ppm = frame.symbol_ppm_known ? v : 0;
 		frames.push_back(frame);
 		while(frames.size() > MAX_FRAMES)
 			frames.pop_front();
@@ -616,7 +663,10 @@ void EDIScopeQtWatermarkDecoder::HandleEvent(const QByteArray& line) {
 QString EDIScopeQtWatermarkDecoder::DecoderText() const {
 	if(decoder_name.isEmpty() && decoder_version.isEmpty())
 		return QString();
-	return QString("%1 %2 (protocol %3)").arg(decoder_name.isEmpty() ? QString("decoder") : decoder_name, decoder_version).arg(decoder_protocol);
+	QString text = QString("%1 %2 (protocol %3)").arg(decoder_name.isEmpty() ? QString("decoder") : decoder_name, decoder_version).arg(decoder_protocol);
+	if(!decoder_engine.isEmpty())
+		text += ", engine " + decoder_engine;
+	return text;
 }
 
 QString EDIScopeQtWatermarkDecoder::StreamText() const {
@@ -630,21 +680,11 @@ QStringList EDIScopeQtWatermarkDecoder::Warnings() const {
 	if(state != State::OK && state != State::WEAK)
 		return warnings;
 	if(state == State::WEAK) {
-		// WEAK = present but no clean single decode lately; only claim "combining"
-		// when a combined message was actually reported recently
+		// present, but the decoder is not reading every message, or only half of each
 		const FRAME* last = frames.empty() ? nullptr : &frames.back();
-		bool combined_recently = last && last->frames > 1
-			&& SystemNowMs() - last->received_ms <= WEAK_COMBINE_RECENT_MS;
-		warnings << (combined_recently ? "weak: decoded only by combining messages"
+		bool read_recently = last && SystemNowMs() - last->received_ms <= WEAK_READ_RECENT_MS;
+		warnings << (read_recently ? "weak: messages are being missed"
 			: "weak: present, not decoded yet");
-	}
-	if(status.polarity < 0)
-		warnings << "inverted audio polarity";
-	if(status.phase_known) {
-		// relative to the polarity's own phase (0 or 180)
-		double dev = std::remainder(status.phase_deg - (status.polarity < 0 ? 180.0 : 0.0), 360.0);
-		if(std::fabs(dev) > PHASE_WARNING_DEG)
-			warnings << QString("phase rotated by %1°").arg((int) std::lround(dev));
 	}
 	if(status.drift_known && std::fabs(status.drift_ppm) > DRIFT_WARNING_PPM)
 		warnings << QString("audio clock drift %1 ppm").arg(status.drift_ppm, 0, 'f', 0);
@@ -667,7 +707,8 @@ EDIScopeQtToolIcon::StateKind EDIScopeQtWatermarkDecoder::Severity() const {
 
 QString EDIScopeQtWatermarkDecoder::StateText() const {
 	switch(state) {
-	case State::IDLE:		return program.isEmpty() ? "no decoder set" : "no service played";
+	case State::IDLE:		return program.isEmpty() ? "no decoder set"
+									: profile.isEmpty() ? "no profile chosen" : "no service played";
 	case State::STARTING:	return "starting";
 	case State::SEARCHING:	return "searching";
 	case State::OK:			return "present";
@@ -693,7 +734,7 @@ EDIScopeQtWatermarkGraph::EDIScopeQtWatermarkGraph(QWidget *parent) : QWidget(pa
 	setMinimumHeight(150);
 }
 
-void EDIScopeQtWatermarkGraph::SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<std::pair<int64_t, bool>>& markers, int64_t now_ms, int64_t start_ms) {
+void EDIScopeQtWatermarkGraph::SetData(const EDIScopeQtWatermarkDecoder::level_history_t& history, const std::vector<int64_t>& markers, int64_t now_ms, int64_t start_ms) {
 	this->history = history;
 	this->markers = markers;
 	this->now_ms = now_ms;
@@ -774,15 +815,15 @@ void EDIScopeQtWatermarkGraph::paintEvent(QPaintEvent* /*event*/) {
 	painter.setBrush(Qt::NoBrush);
 	painter.drawPath(line);
 
-	// the messages decoded, above the plot: filled one by one, outlined combined
+	// the messages decoded, above the plot
 	const double lane_y = plot.top() - marker_lane / 2.0;
-	for(const std::pair<int64_t, bool>& marker : markers) {
-		int64_t age = now_ms - marker.first;
+	painter.setPen(QPen(EDIScopeQtTheme::text_strong, 1.2));
+	painter.setBrush(QBrush(EDIScopeQtTheme::text_strong));
+	for(int64_t marker : markers) {
+		int64_t age = now_ms - marker;
 		if(age < 0 || age > EDIScopeQtHistoryAxis::FIVE_MINUTES.span_ms)
 			continue;
 		double x = axis.XForAge(age);
-		painter.setPen(QPen(EDIScopeQtTheme::text_strong, 1.2));
-		painter.setBrush(marker.second ? QBrush(Qt::NoBrush) : QBrush(EDIScopeQtTheme::text_strong));
 		QPointF diamond[] = {{x, lane_y - 4.5}, {x + 4.5, lane_y}, {x, lane_y + 4.5}, {x - 4.5, lane_y}};
 		painter.drawPolygon(diamond, 4);
 	}
@@ -800,7 +841,7 @@ void EDIScopeQtWatermarkGraph::paintEvent(QPaintEvent* /*event*/) {
 
 
 // --- EDIScopeQtWatermarkWindow -----------------------------------------------------------------
-enum {COL_PLAYED, COL_ID, COL_TIME, COL_OFFSET, COL_COUNTER, COL_COMBINED, COL_COUNT};
+enum {COL_PLAYED, COL_ID, COL_TIME, COL_OFFSET, COL_COUNTER, COL_SCORE, COL_SYMBOL, COL_COUNT};
 
 EDIScopeQtWatermarkWindow::EDIScopeQtWatermarkWindow(QWidget *main_window, EDIScopeQtWatermarkDecoder *decoder) :
 		EDIScopeQtToolWindow(main_window), decoder(decoder), frames_shown(0), frames_shown_first(0) {
@@ -837,8 +878,9 @@ EDIScopeQtWatermarkWindow::EDIScopeQtWatermarkWindow(QWidget *main_window, EDISc
 
 	QLabel *note = new QLabel("The offset is the PC clock minus the time the watermark carries, at the start of each message: it "
 			"tells how late the audio is played compared to when it was marked - meaningful with a synchronised PC clock (NTP) and a "
-			"live source only (for a recording, it tells how old it is). The level is the watermark's strength, from 0 to 1; each "
-			"message decoded is marked above it (outlined: decoded by combining several).", this);
+			"live source only (for a recording, it tells how old it is). The level is the watermark's strength, from 0 to 1, where 0 "
+			"means only just detectable rather than absent; each message decoded is marked above it. A message is reported a few "
+			"seconds after it was played, but is dated by where it sits in the audio, so the offset is unaffected.", this);
 	note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(note, "muted");
 	layout->addWidget(note);
@@ -848,12 +890,13 @@ EDIScopeQtWatermarkWindow::EDIScopeQtWatermarkWindow(QWidget *main_window, EDISc
 	splitter->addWidget(graph);
 
 	frames_view = new QTableWidget(0, COL_COUNT, splitter);
-	frames_view->setHorizontalHeaderLabels({"Played", "ID", "Watermark time (UTC)", "Offset", "Counter", "Combined"});
+	frames_view->setHorizontalHeaderLabels({"Played", "ID", "Watermark time (UTC)", "Offset", "Counter", "Score", "Symbol rate"});
 	frames_view->verticalHeader()->hide();
 	frames_view->setEditTriggers(QAbstractItemView::NoEditTriggers);
 	frames_view->setSelectionBehavior(QAbstractItemView::SelectRows);
 	frames_view->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-	frames_view->horizontalHeader()->setStretchLastSection(true);
+	// the last column holds a number: stretching it would push it to the far right, away from the
+	// rest of the row, so the columns stay as wide as they need and the space is left over
 	frames_view->setFont(EDIScopeQtTheme::MonoFont());
 	EDIScopeQtTheme::MakeTableCopyable(frames_view);
 	splitter->addWidget(frames_view);
@@ -944,16 +987,12 @@ void EDIScopeQtWatermarkWindow::Refresh() {
 			offset_median_text = QString("   (median of the last %1: %2)").arg(offsets.size()).arg(EDIScopeQtWatermarkDecoder::OffsetText(offsets[offsets.size() / 2]));
 		}
 	}
-	QString phase_text = dash;
-	if(st.phase_known)
-		phase_text = QString("%1°").arg((int) std::lround(st.phase_deg));
 	QString html = "<table cellspacing='0' cellpadding='1'>";
 	html += row("Service", decoder->Service().isEmpty() ? dash : decoder->Service());
+	html += row("Profile", decoder->Profile().isEmpty() ? QString("none chosen") : decoder->Profile());
 	html += row("Watermark time", last && last->time_known ? QDateTime::fromMSecsSinceEpoch(last->time_ms, QTimeZone::UTC).toString("yyyy-MM-dd HH:mm:ss.zzz") + " UTC" : dash);
 	html += row("Offset (PC - watermark)", offset_text + offset_median_text);
-	html += row("Level", st.level >= 0 ? QString::number(st.level, 'f', 2) : dash);
-	html += row("Polarity", st.polarity > 0 ? QString("normal") : st.polarity < 0 ? QString("inverted") : dash);
-	html += row("Phase", phase_text);
+	html += row("Level", st.level >= 0 ? QString::number(st.level, 'f', 2) + (st.score >= 0 ? QString("   (score %1)").arg(st.score, 0, 'f', 1) : QString()) : dash);
 	html += row("Clock drift", st.drift_known ? QString("%1 ppm").arg(st.drift_ppm, 0, 'f', 1) : dash);
 	html += row("Messages decoded", QString::number(decoder->Frames().size()));
 	html += "</table>";
@@ -962,10 +1001,10 @@ void EDIScopeQtWatermarkWindow::Refresh() {
 	// the graph: the level, and the messages decoded (on the steady clock, as the level)
 	int64_t steady_now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 	int64_t system_now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-	std::vector<std::pair<int64_t, bool>> markers;
+	std::vector<int64_t> markers;
 	for(const EDIScopeQtWatermarkDecoder::FRAME& f : decoder->Frames()) {
 		int64_t played = f.pc_known ? f.pc_ms : f.received_ms;
-		markers.emplace_back(steady_now - (system_now - played), f.frames > 1);
+		markers.push_back(steady_now - (system_now - played));
 	}
 	graph->SetData(decoder->LevelHistory(), markers, steady_now, decoder->AnalysisStartMs());
 
@@ -1017,7 +1056,8 @@ void EDIScopeQtWatermarkWindow::FillFrames() {
 		set(COL_TIME, f.time_known ? QDateTime::fromMSecsSinceEpoch(f.time_ms, QTimeZone::UTC).toString("yyyy-MM-dd HH:mm:ss.zzz") : dash);
 		set(COL_OFFSET, f.OffsetKnown() ? EDIScopeQtWatermarkDecoder::OffsetText(f.OffsetMs()) : dash, right);
 		set(COL_COUNTER, f.counter >= 0 ? QString::number(f.counter) : dash, right);
-		set(COL_COMBINED, f.frames > 1 ? QString("%1 messages").arg(f.frames) : QString("no"));
+		set(COL_SCORE, f.score >= 0 ? QString::number(f.score, 'f', 1) : dash, right);
+		set(COL_SYMBOL, f.symbol_ppm_known ? QString("%1 ppm").arg(f.symbol_ppm, 0, 'f', 0) : dash, right);
 	}
 	frames_shown = frames.size();
 	frames_shown_first = first;

@@ -47,6 +47,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QUrl>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -934,7 +935,8 @@ void EDIScopeQt::InitWidgets() {
 	status_fib->setToolTip("FIBs discarded because of a wrong CRC since the source was (re)started");
 	UpdateEnsembleDisplay();
 	UpdateCUBar();
-	ApplyWatermarkProgram(QSettings().value("watermark/decoder").toString());
+	ApplyWatermarkProgram(QSettings().value("watermark/decoder").toString(),
+			QSettings().value("watermark/profile").toString());
 
 	resize(1500, 980);
 }
@@ -2207,58 +2209,105 @@ void EDIScopeQt::ShowSettings() {
 	wm_check_layout->addWidget(wm_check_icon, 0, Qt::AlignTop);
 	wm_check_layout->addWidget(wm_check, 1);
 	layout->addLayout(wm_check_layout);
+
+	// The profile to look for, as the program offers them: a watermark is only found by the profile
+	// it was made with, so one has to be chosen before anything is decoded. The list comes from the
+	// program's own answer, so it is empty until a working program is given.
+	layout->addSpacing(8);
+	QLabel *wm_profile_title = new QLabel("Profile", &dialog);
+	wm_profile_title->setStyleSheet("font-weight: 600;");
+	layout->addWidget(wm_profile_title);
+	QComboBox *wm_profile = new QComboBox(&dialog);
+	wm_profile->setMinimumWidth(260);
+	QHBoxLayout *wm_profile_layout = new QHBoxLayout();
+	wm_profile_layout->addWidget(wm_profile);
+	wm_profile_layout->addStretch(1);
+	layout->addLayout(wm_profile_layout);
+
+	using K = EDIScopeQtToolIcon::StateKind;
+	// the profiles offered, keeping what was chosen if it is still among them
+	auto fill_profiles = [wm_profile](const QList<WATERMARK_PROFILE>& profiles) {
+		QString chosen = wm_profile->currentData().toString();
+		QSignalBlocker blocker(wm_profile);
+		wm_profile->clear();
+		wm_profile->addItem(profiles.isEmpty() ? "—" : "Choose a profile", QString());
+		for(const WATERMARK_PROFILE& profile : profiles)
+			wm_profile->addItem(profile.Text(), profile.name);
+		int index = chosen.isEmpty() ? 0 : wm_profile->findData(chosen);
+		wm_profile->setCurrentIndex(index < 0 ? 0 : index);
+		wm_profile->setEnabled(!profiles.isEmpty());
+	};
+	fill_profiles(watermark_decoder->OfferedProfiles());
+	{	// what is set now, before anything is checked again
+		int index = wm_profile->findData(watermark_decoder->Profile());
+		if(index > 0)
+			wm_profile->setCurrentIndex(index);
+	}
+
 	// checked as typed (a moment after the last key): the file, then whether it answers as a
 	// decoder must (see EDIScopeQtWatermarkProbe) - the program set already: its own check's result
-	using K = EDIScopeQtToolIcon::StateKind;
 	auto show_check = [wm_check, wm_check_icon](K kind, const QString& text) {
 		wm_check_icon->setPixmap(EDIScopeQtToolIcon::State(kind, 16));
 		wm_check->setText(text);
 		EDIScopeQtTheme::SetRole(wm_check, kind == K::ERROR ? "error" : kind == K::OK ? "ok" : "muted");
 	};
-	auto show_result = [show_check](bool ok, const QString& text) {
-		if(ok)
-			show_check(K::OK, "Answers as expected: " + text);
-		else
+	auto show_result = [show_check, fill_profiles, wm_profile](bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles) {
+		fill_profiles(ok ? profiles : QList<WATERMARK_PROFILE>());
+		if(!ok)
 			show_check(K::ERROR, text + ". Nothing about the watermark is shown.");
+		else if(wm_profile->currentData().toString().isEmpty())
+			show_check(K::WARNING, "Answers as expected: " + text
+					+ ". Choose a profile below: until then nothing is decoded.");
+		else
+			show_check(K::OK, "Answers as expected: " + text);
 	};
 	EDIScopeQtWatermarkProbe *wm_probe = new EDIScopeQtWatermarkProbe(&dialog);
 	QTimer *wm_probe_delay = new QTimer(&dialog);
 	wm_probe_delay->setSingleShot(true);
 	wm_probe_delay->setInterval(400);
 	connect(wm_probe_delay, &QTimer::timeout, &dialog, [wm_edit, wm_probe]() {wm_probe->Start(wm_edit->text().trimmed());});
-	auto check_wm = [this, wm_edit, wm_probe, wm_probe_delay, show_check, show_result]() {
+	auto check_wm = [this, wm_edit, wm_probe, wm_probe_delay, show_check, show_result, fill_profiles]() {
 		wm_probe_delay->stop();
 		wm_probe->Cancel();
 		QString path = wm_edit->text().trimmed();
 		QFileInfo info(path);
-		if(path.isEmpty())
+		if(path.isEmpty()) {
+			fill_profiles({});
 			show_check(K::OFF, "No decoder: nothing is started, and no watermark information is shown.");
-		else if(!info.exists())
-			show_result(false, "This file doesn't exist");
+		} else if(!info.exists())
+			show_result(false, "This file doesn't exist", {});
 		else if(!info.isFile() || !info.isExecutable())
-			show_result(false, "This file isn't a program (not executable)");
+			show_result(false, "This file isn't a program (not executable)", {});
 		else if(path == watermark_decoder->Program() && !watermark_decoder->IsChecking() && !watermark_decoder->CheckText().isEmpty())
-			show_result(watermark_decoder->IsEnabled(), watermark_decoder->CheckText());
+			show_result(watermark_decoder->IsEnabled(), watermark_decoder->CheckText(), watermark_decoder->OfferedProfiles());
 		else {
+			fill_profiles({});
 			show_check(K::OFF, "Checking...");
 			if(path != watermark_decoder->Program())
 				wm_probe_delay->start();
 			// else: the program set, its check still running - its result comes (Changed)
 		}
 	};
-	connect(wm_probe, &EDIScopeQtWatermarkProbe::Finished, &dialog, [wm_edit, wm_probe_delay, show_result](bool ok, const QString& text) {
+	connect(wm_probe, &EDIScopeQtWatermarkProbe::Finished, &dialog,
+			[wm_edit, wm_probe_delay, show_result](bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles) {
 		if(!wm_probe_delay->isActive())	// not for a path typed since
-			show_result(ok, text);
+			show_result(ok, text, profiles);
 	});
 	connect(watermark_decoder, &EDIScopeQtWatermarkDecoder::Changed, &dialog, [this, wm_edit, check_wm]() {
 		if(wm_edit->text().trimmed() == watermark_decoder->Program() && !watermark_decoder->IsChecking())
 			check_wm();
 	});
 	connect(wm_edit, &QLineEdit::textChanged, &dialog, check_wm);
+	// choosing one clears the "choose a profile" warning right away
+	connect(wm_profile, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, [wm_edit, check_wm]() {
+		if(!wm_edit->text().trimmed().isEmpty())
+			check_wm();
+	});
 	check_wm();
 	QLabel *wm_note = new QLabel("An external program, not part of EDIScope, that decodes the audio watermark (audience measurement) "
 			"of the service played: EDIScope feeds it the audio and shows what it finds in the status bar - a click there opens "
-			"the Watermark window, with every detail.", &dialog);
+			"the Watermark window, with every detail. It looks for one profile at a time, so the right one has to be chosen: "
+			"trying them in turn would cost as much per profile as finding the right one.", &dialog);
 	wm_note->setWordWrap(true);
 	EDIScopeQtTheme::SetRole(wm_note, "muted");
 	layout->addWidget(wm_note);
@@ -2282,7 +2331,9 @@ void EDIScopeQt::ShowSettings() {
 	settings.setValue("update/check", update_check->isChecked());
 
 	QString wm_program = wm_edit->text().trimmed();
+	QString wm_profile_name = wm_profile->currentData().toString();
 	settings.setValue("watermark/decoder", wm_program);
+	settings.setValue("watermark/profile", wm_profile_name);
 
 	images.path = images_folder_edit->text().trimmed();
 	images.slideshow = images_slideshow->isChecked();
@@ -2304,7 +2355,7 @@ void EDIScopeQt::ShowSettings() {
 			shortcuts << b.first;
 	settings.setValue("toolbar/shortcuts", shortcuts);
 	ApplyToolbarShortcuts();
-	ApplyWatermarkProgram(wm_program);
+	ApplyWatermarkProgram(wm_program, wm_profile_name);
 
 	settings.setValue("appearance/one_window", one_window_check->isChecked());
 	if(one_window_check->isChecked() != one_window)
@@ -2906,8 +2957,10 @@ void EDIScopeQt::ShowWatermarkWindow() {
 		wm_window->activateWindow();
 }
 
-void EDIScopeQt::ApplyWatermarkProgram(const QString& program) {
+void EDIScopeQt::ApplyWatermarkProgram(const QString& program, const QString& profile) {
 	watermark_decoder->SetProgram(program);	// its check's result: Changed
+	// the profile only takes effect once the check said the program offers it (see CheckDone)
+	watermark_decoder->SetProfile(profile);
 	UpdateWatermarkIndicator();
 }
 
@@ -2918,7 +2971,9 @@ void EDIScopeQt::UpdateWatermarkIndicator() {
 
 	using State = EDIScopeQtWatermarkDecoder::State;
 	const State state = watermark_decoder->GetState();
-	if(!watermark_decoder->IsEnabled() || state == State::IDLE) {
+	// a program that works but no profile chosen: shown, so that it is clear one is still needed
+	const bool needs_profile = watermark_decoder->IsEnabled() && !watermark_decoder->IsReady();
+	if(!watermark_decoder->IsEnabled() || (state == State::IDLE && !needs_profile)) {
 		wm_block->hide();
 		return;
 	}
