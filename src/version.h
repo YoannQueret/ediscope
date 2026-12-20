@@ -23,7 +23,7 @@
 
 // usually externally derived from git
 #ifndef EDISCOPE_VERSION
-#define EDISCOPE_VERSION "2.3.5"
+#define EDISCOPE_VERSION "2.4.0"
 #endif
 
 
