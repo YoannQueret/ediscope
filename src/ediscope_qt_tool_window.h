@@ -89,9 +89,11 @@ namespace EDIScopeQtToolIcon {
 	QPixmap Warning(int size);
 
 	// a state, told by its shape as much as by its colour: OK a check mark in a circle (the theme's
-	// OK colour), WARNING the triangle above, ERROR a cross in an octagon (error colour), OFF a
+	// OK colour), WARNING the triangle above, FAULT a cross in an octagon (error colour), OFF a
 	// pause sign in a circle (muted text colour)
-	enum class StateKind {OK, WARNING, ERROR, OFF};
+	// FAULT, not ERROR: <windows.h> defines ERROR as 0, so an enumerator of that name cannot be
+	// named in any file that reaches it (see ensemble_source.h -> winsock2.h)
+	enum class StateKind {OK, WARNING, FAULT, OFF};
 	QPixmap State(StateKind kind, int size);
 }
 

@@ -2249,12 +2249,12 @@ void EDIScopeQt::ShowSettings() {
 	auto show_check = [wm_check, wm_check_icon](K kind, const QString& text) {
 		wm_check_icon->setPixmap(EDIScopeQtToolIcon::State(kind, 16));
 		wm_check->setText(text);
-		EDIScopeQtTheme::SetRole(wm_check, kind == K::ERROR ? "error" : kind == K::OK ? "ok" : "muted");
+		EDIScopeQtTheme::SetRole(wm_check, kind == K::FAULT ? "error" : kind == K::OK ? "ok" : "muted");
 	};
 	auto show_result = [show_check, fill_profiles, wm_profile](bool ok, const QString& text, const QList<WATERMARK_PROFILE>& profiles) {
 		fill_profiles(ok ? profiles : QList<WATERMARK_PROFILE>());
 		if(!ok)
-			show_check(K::ERROR, text + ". Nothing about the watermark is shown.");
+			show_check(K::FAULT, text + ". Nothing about the watermark is shown.");
 		else if(wm_profile->currentData().toString().isEmpty())
 			show_check(K::WARNING, "Answers as expected: " + text
 					+ ". Choose a profile below: until then nothing is decoded.");

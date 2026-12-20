@@ -264,7 +264,7 @@ QPixmap EDIScopeQtToolIcon::State(StateKind kind, int size) {
 		QPointF check[] = {{7, 12.5}, {10.5, 16}, {17, 8.5}};
 		painter.drawPolyline(check, 3);
 		break; }
-	case StateKind::ERROR: {
+	case StateKind::FAULT: {
 		QPolygonF octagon;
 		for(int i = 0; i < 8; i++) {
 			double a = (22.5 + 45 * i) * 3.14159265358979 / 180;

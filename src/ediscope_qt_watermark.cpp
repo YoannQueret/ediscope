@@ -699,7 +699,7 @@ EDIScopeQtToolIcon::StateKind EDIScopeQtWatermarkDecoder::Severity() const {
 		return Warnings().isEmpty() ? K::OK : K::WARNING;
 	case State::NONE:
 	case State::FAILED:
-		return K::ERROR;
+		return K::FAULT;
 	default:
 		return K::OFF;
 	}
@@ -963,7 +963,7 @@ void EDIScopeQtWatermarkWindow::Refresh() {
 	switch(decoder->Severity()) {
 	case EDIScopeQtToolIcon::StateKind::OK:			EDIScopeQtTheme::SetRole(state_label, "ok"); break;
 	case EDIScopeQtToolIcon::StateKind::WARNING:	EDIScopeQtTheme::SetRole(state_label, "warning"); break;
-	case EDIScopeQtToolIcon::StateKind::ERROR:		EDIScopeQtTheme::SetRole(state_label, "error"); break;
+	case EDIScopeQtToolIcon::StateKind::FAULT:		EDIScopeQtTheme::SetRole(state_label, "error"); break;
 	default:										EDIScopeQtTheme::SetRole(state_label, "muted"); break;
 	}
 
