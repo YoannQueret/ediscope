@@ -2896,11 +2896,15 @@ void EDIScopeQt::ArchiveRDNSLogos(int eid, int sid, const RDNS_RESULT& result) {
 	if(!image_archive.Enabled(EDIScopeQtImageArchive::Kind::RDNS))
 		return;
 
+	// the SI.xml a receiver preferring TLS would have read (ETSI TS 102 818 clause 10.2.2.1) -
+	// the other transport, when it answers too, almost always serves the very same logos
+	const RDNS_SPI_BRANCH& branch = result.Best();
+
 	std::vector<const RDNS_XML_LOGO*> logos;
-	if(result.si_service_matched)
-		for(const RDNS_XML_LOGO& logo : result.si_service.logos)
+	if(branch.si_service_matched)
+		for(const RDNS_XML_LOGO& logo : branch.si_service.logos)
 			logos.push_back(&logo);
-	for(const RDNS_XML_LOGO& logo : result.si_provider.logos)
+	for(const RDNS_XML_LOGO& logo : branch.si_provider.logos)
 		logos.push_back(&logo);
 	for(const RDNS_XML_LOGO *logo : logos)
 		image_archive.SaveLogo(EDIScopeQtImageArchive::Kind::RDNS, eid, (uint32_t) sid, logo->data, logo->url, logo->mime);

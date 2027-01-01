@@ -24,8 +24,13 @@ Service linking (FIG 0/6), Frequency Information (FIG 0/21) and OE Services
 (FIG 0/24).
 .TP
 .B RadioDNS
-RadioDNS (ETSI TS 103 270) resolution of every service, stage by stage, and
-the Service Information it leads to.
+RadioDNS (ETSI TS 103 270) resolution of every service, stage by stage, over
+both SPI transports of ETSI TS 102 818 clause 10.2.2
+.RB ( _radiospi._tcp
+over HTTPS, with certificate validation, and the legacy
+.B _radioepg._tcp
+over HTTP), and the Service Information each leads to. A service is only OK
+when both transports work and agree.
 .TP
 .B SPI / EPG
 Service and Programme Information (ETSI TS 102 371/102 818) carried in the

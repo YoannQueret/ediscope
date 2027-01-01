@@ -151,12 +151,20 @@ EDIScopeQtRDNSWindow::EDIScopeQtRDNSWindow(QWidget *parent) : EDIScopeQtToolWind
 	QGridLayout *grid = new QGridLayout();
 	grid->setHorizontalSpacing(10);
 	grid->setVerticalSpacing(4);
-	static const char *stage_titles[] = {"FQDN:", "GCC:", "DNS CNAME:", "DNS SRV (_radioepg._tcp):", "HTTP (SI.xml):"};
-	for(int i = 0; i < 5; i++) {
-		QLabel *title = new QLabel(stage_titles[i], detail);
+	// the two SPI transports of ETSI TS 102 818 clause 10.2.2, each from its SRV record to its
+	// SI.xml - the one requiring TLS first, as a receiver is recommended to prefer it
+	static const char *titles[STAGE_COUNT] = {
+		"FQDN:", "GCC:", "DNS CNAME:",
+		"DNS SRV (_radiospi._tcp):", "SI.xml over HTTPS:",
+		"DNS SRV (_radioepg._tcp):", "SI.xml over HTTP:",
+		"HTTPS vs HTTP SI.xml:",
+	};
+	for(int i = 0; i < STAGE_COUNT; i++) {
+		QLabel *title = new QLabel(titles[i], detail);
 		EDIScopeQtTheme::SetRole(title, "caption");
 		title->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 		grid->addWidget(title, i, 0);
+		stage_titles[i] = title;
 
 		stage_values[i] = new QLabel(detail);
 		stage_values[i]->setAlignment(Qt::AlignLeft | Qt::AlignTop);
@@ -177,7 +185,7 @@ EDIScopeQtRDNSWindow::EDIScopeQtRDNSWindow(QWidget *parent) : EDIScopeQtToolWind
 	result_layout->addWidget(result_tabs, 1);
 	detail_layout->addWidget(result_area, 1);
 	splitter->addWidget(detail);
-	splitter->setSizes({280, 620});
+	splitter->setSizes({360, 620});
 	splitter->setStretchFactor(1, 1);
 
 	// --- "Info" tab ---
@@ -385,6 +393,17 @@ int EDIScopeQtRDNSWindow::SelectedRow() const {
 	return items.isEmpty() ? -1 : items.first()->row();
 }
 
+// why this transport isn't usable, in as few words as the list's status column can hold - the
+// trace in the detail pane spells out the same thing in full
+static QString BranchShortFailure(const RDNS_SPI_BRANCH& branch) {
+	QString transport = branch.tls ? "HTTPS" : "HTTP";
+	if(!branch.srv.success)
+		return "no " + transport;
+	if(!branch.http.success)
+		return RadioDNSResolver::IsTLSCertificateError(branch.http.detail) ? "bad certificate" : transport + " unreachable";
+	return transport + " SI.xml";
+}
+
 void EDIScopeQtRDNSWindow::RefreshRowStatus(int row) {
 	if(row < 0 || row >= (int) services.size())
 		return;
@@ -399,24 +418,48 @@ void EDIScopeQtRDNSWindow::RefreshRowStatus(int row) {
 		status = "… Testing";
 	} else if(result_it != results.end()) {
 		const RDNS_RESULT& result = result_it->second;
-		if(result.FullyResolved()) {
+		switch(result.Status()) {
+		case RDNS_RESULT::STATUS_OK:
+			// both transports of ETSI TS 102 818 clause 10.2.2, both serving the same SI.xml
 			status = "✓ OK";
 			color = EDIScopeQtTheme::ok;
-		} else if(result.http.attempted) {
-			status = "✗ Blocked: HTTP";
+			break;
+		case RDNS_RESULT::STATUS_PARTIAL:
+			// one of the two transports only, or two documents that disagree: a receiver's
+			// experience then depends on which one it picked
+			status = !result.tls.Complete() ? "⚠ Partial: " + BranchShortFailure(result.tls) :
+					!result.legacy.Complete() ? "⚠ Partial: " + BranchShortFailure(result.legacy) :
+					"⚠ Partial: SI.xml differ";
+			color = EDIScopeQtTheme::warning;
+			break;
+		case RDNS_RESULT::STATUS_BLOCKED:
+			status = !result.cname.success ? "✗ Blocked: DNS CNAME" :
+					(!result.tls.srv.success && !result.legacy.srv.success) ? "✗ Blocked: DNS SRV" :
+					(!result.tls.http.success && !result.legacy.http.success) ? "✗ Blocked: SI.xml" :
+					"✗ Blocked: SI.xml contents";
 			color = EDIScopeQtTheme::error;
-		} else if(result.srv.attempted) {
-			status = "✗ Blocked: DNS SRV";
-			color = EDIScopeQtTheme::error;
-		} else if(result.cname.attempted) {
-			status = "✗ Blocked: DNS CNAME";
-			color = EDIScopeQtTheme::error;
+			break;
 		}
 	}
 
 	QTableWidgetItem *item = new QTableWidgetItem(status);
 	item->setForeground(color);
 	services_list->setItem(row, 1, item);
+}
+
+// one SPI transport's SI.xml row: its transport outcome, and what the document turned out to hold
+static void SetSIStage(QLabel *value, const RDNS_SPI_BRANCH& branch) {
+	if(!branch.http.attempted) {
+		value->setText("(not reached)");
+		EDIScopeQtTheme::SetRole(value, "muted");
+	} else if(!branch.http.success) {
+		value->setText("✗ " + QString::fromStdString(branch.http.detail));
+		EDIScopeQtTheme::SetRole(value, "error");
+	} else {
+		// fetched: the verdict is the document's own
+		value->setText(QString(branch.si.success ? "✓ " : "✗ ") + QString::fromStdString(branch.http.detail + " - " + branch.si.detail));
+		EDIScopeQtTheme::SetRole(value, branch.si.success ? "ok" : "error");
+	}
 }
 
 void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
@@ -426,6 +469,8 @@ void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
 		test_selected_button->setEnabled(false);
 		for(QLabel *value : stage_values)
 			value->clear();
+		stage_titles[STAGE_SI_MATCH]->setVisible(false);
+		stage_values[STAGE_SI_MATCH]->setVisible(false);
 		result_tabs->setVisible(false);
 		return;
 	}
@@ -441,8 +486,10 @@ void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
 	std::map<std::pair<int,int>,RDNS_RESULT>::const_iterator result_it = results.find(key);
 	if(result_it == results.end()) {
 		stage_values[0]->setText(is_pending ? "(testing…)" : "(not tested yet)");
-		for(int i = 1; i < 5; i++)
+		for(int i = 1; i < STAGE_COUNT; i++)
 			stage_values[i]->clear();
+		stage_titles[STAGE_SI_MATCH]->setVisible(false);
+		stage_values[STAGE_SI_MATCH]->setVisible(false);
 		result_tabs->setVisible(false);
 		return;
 	}
@@ -451,10 +498,11 @@ void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
 	stage_values[0]->setText(result.fqdn.empty() ? "(couldn't be built)" : QString::fromStdString(result.fqdn));
 	stage_values[1]->setText(result.gcc.empty() ? "(unknown)" : QString::fromStdString(result.gcc));
 
-	const RDNS_STAGE *stages[] = {&result.cname, &result.srv, &result.http};
+	const RDNS_STAGE *srv_stages[] = {&result.cname, &result.tls.srv, &result.legacy.srv};
+	QLabel *srv_values[] = {stage_values[2], stage_values[3], stage_values[5]};
 	for(int i = 0; i < 3; i++) {
-		const RDNS_STAGE& stage = *stages[i];
-		QLabel *value = stage_values[2 + i];
+		const RDNS_STAGE& stage = *srv_stages[i];
+		QLabel *value = srv_values[i];
 		if(!stage.attempted) {
 			value->setText("(not reached)");
 			EDIScopeQtTheme::SetRole(value, "muted");
@@ -463,6 +511,19 @@ void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
 			EDIScopeQtTheme::SetRole(value, stage.success ? "ok" : "error");
 		}
 	}
+	SetSIStage(stage_values[4], result.tls);
+	SetSIStage(stage_values[6], result.legacy);
+
+	// only meaningful once both transports served a document
+	bool both_fetched = result.tls.Fetched() && result.legacy.Fetched();
+	stage_titles[STAGE_SI_MATCH]->setVisible(both_fetched);
+	stage_values[STAGE_SI_MATCH]->setVisible(both_fetched);
+	if(both_fetched) {
+		stage_values[STAGE_SI_MATCH]->setText(result.si_differs ?
+				"✗ the two documents describe this service differently: what a receiver shows depends on the transport it picked" :
+				"✓ both documents describe this service the same way");
+		EDIScopeQtTheme::SetRole(stage_values[STAGE_SI_MATCH], result.si_differs ? "error" : "ok");
+	}
 
 	result_tabs->setVisible(result.FullyResolved());
 	if(result.FullyResolved())
@@ -470,6 +531,10 @@ void EDIScopeQtRDNSWindow::ShowDetailForSelection() {
 }
 
 void EDIScopeQtRDNSWindow::PopulateResultTabs(const RDNS_RESULT& result) {
+	// what is shown is what a receiver preferring TLS would have read (ETSI TS 102 818 clause
+	// 10.2.2.1); the "Both SI.xml" line above says whether the other transport agrees
+	const RDNS_SPI_BRANCH& branch = result.Best();
+
 	auto best_name = [](const RDNS_XML_SERVICE& s) {
 		return !s.long_name.empty() ? s.long_name : !s.medium_name.empty() ? s.medium_name : s.short_name;
 	};
@@ -478,35 +543,35 @@ void EDIScopeQtRDNSWindow::PopulateResultTabs(const RDNS_RESULT& result) {
 	};
 
 	// --- Info ---
-	bool have_provider_info = !result.si_provider.IsEmpty();
-	bool have_service_info = result.si_service_matched && !result.si_service.IsEmpty();
+	bool have_provider_info = !branch.si_provider.IsEmpty();
+	bool have_service_info = branch.si_service_matched && !branch.si_service.IsEmpty();
 
-	info_placeholder->setVisible(!result.si_parsed || (!have_provider_info && !have_service_info));
+	info_placeholder->setVisible(!branch.si_parsed || (!have_provider_info && !have_service_info));
 
 	info_provider_name->setVisible(have_provider_info);
-	info_provider_desc->setVisible(have_provider_info && !best_description(result.si_provider).empty());
+	info_provider_desc->setVisible(have_provider_info && !best_description(branch.si_provider).empty());
 	if(have_provider_info) {
-		info_provider_name->setText("Service Provider: " + QString::fromStdString(best_name(result.si_provider)));
-		info_provider_desc->setText(QString::fromStdString(best_description(result.si_provider)));
+		info_provider_name->setText("Service Provider: " + QString::fromStdString(best_name(branch.si_provider)));
+		info_provider_desc->setText(QString::fromStdString(best_description(branch.si_provider)));
 	}
-	FillLogoList(info_provider_logos, result.si_provider.logos);
+	FillLogoList(info_provider_logos, branch.si_provider.logos);
 
 	info_service_name->setVisible(have_service_info);
-	info_service_desc->setVisible(have_service_info && !best_description(result.si_service).empty());
+	info_service_desc->setVisible(have_service_info && !best_description(branch.si_service).empty());
 	if(have_service_info) {
-		info_service_name->setText("This service: " + QString::fromStdString(best_name(result.si_service)));
-		info_service_desc->setText(QString::fromStdString(best_description(result.si_service)));
+		info_service_name->setText("This service: " + QString::fromStdString(best_name(branch.si_service)));
+		info_service_desc->setText(QString::fromStdString(best_description(branch.si_service)));
 	}
 
 	// --- Logos --- (this service's own - the serviceProvider's are on the Info tab)
-	FillLogoList(logos_list, result.si_service.logos);
-	logos_stack->setCurrentIndex(result.si_service.logos.empty() ? 0 : 1);
+	FillLogoList(logos_list, branch.si_service.logos);
+	logos_stack->setCurrentIndex(branch.si_service.logos.empty() ? 0 : 1);
 
 	// --- Bearers ---
 	bearers_view->setSortingEnabled(false);	// while filling, or rows end up scattered
-	bearers_view->setRowCount((int) result.si_service.bearers.size());
-	for(size_t i = 0; i < result.si_service.bearers.size(); i++) {
-		const RDNS_XML_BEARER& bearer = result.si_service.bearers[i];
+	bearers_view->setRowCount((int) branch.si_service.bearers.size());
+	for(size_t i = 0; i < branch.si_service.bearers.size(); i++) {
+		const RDNS_XML_BEARER& bearer = branch.si_service.bearers[i];
 		bearers_view->setItem((int) i, 0, new QTableWidgetItem(QString::fromStdString(bearer.id)));
 		bearers_view->setItem((int) i, 1, new EDIScopeQtNumericItem(bearer.bitrate.empty() ? QString() : QString::fromStdString(bearer.bitrate) + " kBit/s",
 				bearer.bitrate.empty() ? -1 : atoi(bearer.bitrate.c_str())));
@@ -517,8 +582,8 @@ void EDIScopeQtRDNSWindow::PopulateResultTabs(const RDNS_RESULT& result) {
 	bearers_view->resizeColumnsToContents();
 
 	// --- SI.xml --- (re-indented: servers often send it on a single line)
-	xml_view->setPlainText(result.si_parsed ? IndentXML(QString::fromStdString(result.si_xml)) :
-			QString::fromStdString(result.si_xml.empty() ? "" : result.si_xml + "\n\n(couldn't be parsed as well-formed XML)"));
+	xml_view->setPlainText(branch.si_parsed ? IndentXML(QString::fromStdString(branch.si_xml)) :
+			QString::fromStdString(branch.si_xml.empty() ? "" : branch.si_xml + "\n\n(couldn't be parsed as well-formed XML)"));
 }
 
 void EDIScopeQtRDNSWindow::RequestTest(const SERVICE_ENTRY& service) {

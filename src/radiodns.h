@@ -75,6 +75,45 @@ struct RDNS_STAGE {
 	RDNS_STAGE() : attempted(false), success(false) {}
 };
 
+// --- RDNS_SPI_BRANCH -----------------------------------------------------------------
+// one of the two SPI transports a service provider may advertise (ETSI TS 102 818 clause 10.2.2.1:
+// "The present document defines two DNS SRV service names: for application servers not supporting
+// TLS: radioepg; for application servers requiring TLS: radiospi"), from its DNS SRV record down to
+// the SI.xml it leads to and that document's own contents
+struct RDNS_SPI_BRANCH {
+	bool tls;			// true: _radiospi._tcp + HTTPS (clause 10.2.2.3); false: _radioepg._tcp + HTTP (clause 10.2.2.2)
+
+	RDNS_STAGE srv;		// _radiospi._tcp/_radioepg._tcp.<Authoritative FQDN> DNS SRV lookup
+	std::string srv_target;
+	int srv_port;
+
+	RDNS_STAGE http;	// the transport: GET http(s)://<srv_target>:<srv_port>/radiodns/spi/3.1/SI.xml (redirects followed)
+	int http_status;
+	std::string http_content_type;
+	std::string si_xml;
+	bool tls_unverified;	// TLS branch fetched, but the server certificate couldn't be checked (no CA store on this system)
+
+	// the contents: si_parsed is false if si_xml wasn't even well-formed XML (si_provider/
+	// si_service/si_service_matched are then meaningless). The SI.xml lists every service of this
+	// provider, not just this one, so si_service is the one entry (if any) whose own <bearer>
+	// matches this service's own DAB bearerURI (ETSI TS 103 270 clause 5.1.2.4). si holds the
+	// verdict on all of it: well-formed, this service listed, and its logos actually fetched
+	RDNS_STAGE si;
+	bool si_parsed;
+	RDNS_XML_SERVICE si_provider;
+	RDNS_XML_SERVICE si_service;
+	bool si_service_matched;
+
+	RDNS_SPI_BRANCH() : tls(false), srv_port(0), http_status(0), tls_unverified(false), si_parsed(false), si_service_matched(false) {}
+
+	// true once an SI.xml was actually fetched - whatever it then turned out to hold
+	bool Fetched() const {return http.attempted && http.success;}
+
+	// true once this transport is usable end to end by a receiver: SRV record, SI.xml fetched,
+	// well-formed, listing this very service, and its logos available
+	bool Complete() const {return Fetched() && si.attempted && si.success;}
+};
+
 // --- RDNS_RESULT -----------------------------------------------------------------
 // the full trace of one service's RadioDNS resolution attempt
 struct RDNS_RESULT {
@@ -84,39 +123,48 @@ struct RDNS_RESULT {
 	RDNS_STAGE cname;	// RadioDNS FQDN -> Authoritative FQDN (ETSI TS 103 270 clause 5.2)
 	std::string authoritative_fqdn;
 
-	RDNS_STAGE srv;		// _radioepg._tcp.<Authoritative FQDN> DNS SRV lookup (RadioDNS SPI HOWTO)
-	std::string srv_target;
-	int srv_port;
+	RDNS_SPI_BRANCH tls;	// _radiospi._tcp, over HTTPS
+	RDNS_SPI_BRANCH legacy;	// _radioepg._tcp, over HTTP
 
-	RDNS_STAGE http;	// HTTP GET http://<srv_target>:<srv_port>/radiodns/spi/3.1/SI.xml (redirects followed)
-	int http_status;
-	std::string http_content_type;
-	std::string si_xml;
+	// both transports served an SI.xml, and the two don't describe this service the same way
+	// (names, descriptions, bearers, logos - a differing creationTime or logo URL scheme being
+	// legitimate, see Resolve()): what a receiver shows then depends on the transport it picked
+	bool si_differs;
 
-	// the fetched si_xml, decoded (ETSI TS 102 818) - si_parsed is false if si_xml wasn't even
-	// well-formed XML (si_provider/si_service/si_service_matched are then meaningless). The SI.xml
-	// lists every service of this provider, not just this one, so si_service is the one entry (if
-	// any) whose own <bearer> matches this service's own DAB bearerURI (clause 5.1.2.4)
-	bool si_parsed;
-	RDNS_XML_SERVICE si_provider;
-	RDNS_XML_SERVICE si_service;
-	bool si_service_matched;
+	RDNS_RESULT() : si_differs(false) {tls.tls = true;}
 
-	RDNS_RESULT() : srv_port(0), http_status(0), si_parsed(false), si_service_matched(false) {}
+	enum STATUS {
+		STATUS_BLOCKED,	// neither transport is usable
+		STATUS_PARTIAL,	// only one of the two is, or the two SI.xml documents disagree
+		STATUS_OK,		// both are, and they agree
+	};
+	STATUS Status() const {
+		if(!tls.Complete() && !legacy.Complete())
+			return STATUS_BLOCKED;
+		if(!tls.Complete() || !legacy.Complete() || si_differs)
+			return STATUS_PARTIAL;
+		return STATUS_OK;
+	}
 
-	// true once the chain made it all the way through to a fetched SI.xml
-	bool FullyResolved() const {return http.attempted && http.success;}
+	// the transport whose SI.xml is shown: the one requiring TLS when it resolved (ETSI TS 102 818
+	// clause 10.2.2.1, "clients are recommended to prioritize the use of application servers that
+	// require TLS"), the legacy one otherwise
+	const RDNS_SPI_BRANCH& Best() const {return tls.Fetched() ? tls : legacy;}
+
+	// true once either transport made it all the way through to a fetched SI.xml - i.e. there is
+	// something to show about this service
+	bool FullyResolved() const {return tls.Fetched() || legacy.Fetched();}
 };
 
 
 // --- RadioDNSResolver -----------------------------------------------------------------
 // Resolves a DAB service's RadioDNS/Hybrid Radio chain: builds the RadioDNS FQDN from its
 // broadcast parameters (ETSI TS 103 270 clause 5.1.2.2), resolves it to an Authoritative FQDN
-// (DNS CNAME, clause 5.2), looks up that FQDN's SPI/EPG application server (DNS SRV
-// _radioepg._tcp, per RadioDNS's own "HOWTO - Add SRV records to your Authoritative FQDN") and
-// fetches its Service Information document over HTTP (/radiodns/spi/3.1/SI.xml, per RadioDNS's
-// own "HOWTO - Make an SI file accessible...") - exactly the chain a RadioDNS Hybrid Radio
-// receiver itself performs. Entirely blocking/synchronous (DNS + HTTP I/O): always run on a
+// (DNS CNAME, clause 5.2), then follows BOTH SPI transports of ETSI TS 102 818 clause 10.2.2 -
+// _radiospi._tcp + HTTPS and the legacy _radioepg._tcp + HTTP - down to each one's Service
+// Information document (/radiodns/spi/3.1/SI.xml) and its logos: exactly the chain a RadioDNS
+// Hybrid Radio receiver itself performs, on both transports, so that a provider advertising only
+// one of the two shows up as such. Entirely blocking/synchronous (DNS + HTTP I/O): always run on a
 // background thread, never on the UI thread.
 class RadioDNSResolver {
 public:
@@ -154,12 +202,28 @@ public:
 	// at most 4 fetches at once towards a server
 	static bool FetchLogo(RDNS_XML_LOGO& logo);
 
-	// a plain HTTP(S) GET of a URL (no certificate validation, see HttpsGet) - also used by the
-	// new version check. Redirects (301, 302, 303, 307, 308) are followed, up to 5 - servers
-	// commonly redirect http:// to https://; final_url (if given) gets the URL finally fetched
-	static bool HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url = nullptr);
+	// a plain HTTP(S) GET of a URL - also used by the new version check. Redirects (301, 302, 303,
+	// 307, 308) are followed, up to 5 - servers commonly redirect http:// to https://; final_url
+	// (if given) gets the URL finally fetched. verify_tls asks for the server's certificate to be
+	// validated against the system root certificates (see TLSTrustStoreAvailable()); without it no
+	// certificate is checked, which is what the logo/version fetches want (a diagnostic tool
+	// fetching publicly-served assets, not a security boundary)
+	static bool HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url = nullptr, bool verify_tls = false);
+
+	// true if stage detail/error text reports a server certificate the system's root certificates
+	// don't vouch for - the one HTTPS failure the server itself has to fix, worth saying out loud
+	static bool IsTLSCertificateError(const std::string& error);
+
+	// true if this system's root certificates could be found, i.e. a server certificate can be
+	// validated at all. Loaded once, on the first call. False on a system without any CA store, in
+	// which case HTTPS still works but nothing is validated (and is reported as such, rather than
+	// blaming the server)
+	static bool TLSTrustStoreAvailable();
 
 private:
+	// one SPI transport of ETSI TS 102 818 clause 10.2.2, end to end
+	static void ResolveSPIBranch(RDNS_SPI_BRANCH& branch, const std::string& authoritative_fqdn, const std::string& own_bearer_uri);
+
 	static bool QueryCNAME(const std::string& fqdn, std::string& target, std::string& error);
 	static bool QuerySRV(const std::string& fqdn, std::string& target, int& port, std::string& error);
 
@@ -173,10 +237,10 @@ private:
 
 	static bool HttpGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error);
 
-	// same as HttpGet(), over TLS (SNI is set, but the server's certificate is NOT validated -
-	// this is a diagnostic tool fetching publicly-served SI.xml/logo assets, not a security
-	// boundary, and shipping a CA trust store/verification policy is out of scope)
-	static bool HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error);
+	// same as HttpGet(), over TLS (SNI is always set). With verify, the server's certificate chain
+	// and host name are checked against the system root certificates, and a rejected certificate
+	// is reported as such; without it, nothing is validated
+	static bool HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error, bool verify);
 };
 
 #endif /* RADIODNS_H_ */

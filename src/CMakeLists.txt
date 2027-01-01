@@ -62,9 +62,10 @@ set(ediscope_qt_sources
 
 # resolv: res_query()/ns_*() used by radiodns.cpp for raw CNAME/SRV DNS record lookups - on
 # Windows, DnsQuery() (dnsapi) instead, and Winsock (ws2_32) for every socket
-# openssl: TLS transport for radiodns.cpp's HTTPS fetches (see top-level CMakeLists.txt)
+# openssl: TLS transport for radiodns.cpp's HTTPS fetches (see top-level CMakeLists.txt) - on
+# Windows its root certificates come from the system store, through CryptoAPI (crypt32)
 if(WIN32)
-    set(platform_link_list ws2_32 dnsapi)
+    set(platform_link_list ws2_32 dnsapi crypt32)
 else()
     set(platform_link_list resolv)
 endif()

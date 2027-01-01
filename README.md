@@ -394,10 +394,36 @@ can be copied with a right-click.
 Every audio service is resolved automatically (ETSI TS 103 270) as soon
 as its broadcast parameters are known. The "RadioDNS" window shows, per
 service, how far the resolution got - the RadioDNS FQDN, the DNS CNAME,
-the DNS SRV of its SPI application, and the HTTP(S) fetch of its SI.xml -
-and, once resolved, what the SI.xml says about it: names, descriptions,
-logos (shown full size on hover), bearers (copied with a right-click,
-streams can be opened) and the document itself.
+then **both SPI transports** of ETSI TS 102 818 clause 10.2.2 - and,
+once resolved, what the SI.xml says about it: names, descriptions, logos
+(shown full size on hover), bearers (copied with a right-click, streams
+can be opened) and the document itself.
+
+A service provider may advertise its Service Information over two DNS
+SRV records: `_radiospi._tcp`, served over HTTPS, and the legacy
+`_radioepg._tcp`, served over plain HTTP. EDIScope follows both, each
+down to its own SI.xml and logos, and grades the service:
+
+| State | Meaning |
+|---|---|
+| ✓ OK | both transports work end to end, and describe the service the same way |
+| ⚠ Partial | only one of the two does, or the two documents disagree |
+| ✗ Blocked | neither does - the line of the trace that failed says where |
+
+A transport counts as working only if its SRV record resolves, its
+SI.xml is fetched and well-formed, that document lists **this** service
+(by its own DAB bearer URI) and its logos can actually be downloaded.
+
+The `_radiospi._tcp` server is required to use TLS, so its certificate
+is validated against the system root certificates, exactly as a receiver
+would: an expired, self-signed or wrong-host certificate is reported as
+such. On a system with no root certificates at all, nothing can be
+checked, and the trace says so rather than blaming the server.
+
+The two documents are compared on what they say about the service -
+names, descriptions, bearers and logos - and not byte for byte: a
+`creationTime` stamped per request, or logo URLs served in the scheme of
+the transport they came over, are normal and are not reported.
 
 
 ### SPI (Service and Programme Information)

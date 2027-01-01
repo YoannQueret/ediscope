@@ -34,6 +34,17 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windns.h>
+#include <wincrypt.h>
+// wincrypt.h defines names of its own that collide with OpenSSL's types (X509_NAME, ...): dropped
+// here, before the OpenSSL headers below - only CertOpenSystemStore()/CertEnumCertificatesInStore()
+// are used from it (see LoadTrustStore())
+#undef X509_NAME
+#undef X509_EXTENSIONS
+#undef X509_CERT_PAIR
+#undef PKCS7_ISSUER_AND_SERIAL
+#undef PKCS7_SIGNER_INFO
+#undef OCSP_REQUEST
+#undef OCSP_RESPONSE
 #include <strings.h>
 #else
 #include <arpa/nameser.h>
@@ -49,6 +60,7 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include "xml_tree.h"
 
@@ -72,6 +84,9 @@ static const int HTTP_ATTEMPTS = 3;
 // fetches running at the same time towards one server, at most (as web browsers do): a server hit
 // by dozens of TLS handshakes at once may leave some of them unanswered (seen with a logo server)
 static const int HTTP_PER_HOST = 4;
+// how HttpsGet() reports a certificate the system's root certificates don't vouch for - the one
+// failure worth telling apart from a network/protocol one, and never worth retrying
+static const char TLS_CERT_ERROR_PREFIX[] = "invalid TLS certificate:";
 
 
 std::string RadioDNSResolver::DeriveGCC(int ecc, uint32_t sid, bool sid_32bit) {
@@ -166,7 +181,7 @@ bool RadioDNSResolver::QuerySRV(const std::string& fqdn, std::string& target, in
 	DNS_STATUS status = DnsQuery_A(fqdn.c_str(), DNS_TYPE_SRV, DNS_QUERY_STANDARD, nullptr, (PDNS_RECORD*) &records, nullptr);
 	if(status != 0) {
 		error = (status == DNS_ERROR_RCODE_NAME_ERROR || status == DNS_INFO_NO_RECORDS) ?
-				"Authoritative FQDN found, but no SPI/EPG (_radioepg._tcp) SRV record" :
+				"Authoritative FQDN found, but no SRV record for this application" :
 				"DNS query failed (error " + std::to_string(status) + ")";
 		return false;
 	}
@@ -301,7 +316,7 @@ bool RadioDNSResolver::QuerySRV(const std::string& fqdn, std::string& target, in
 	int len = res_query(fqdn.c_str(), ns_c_in, ns_t_srv, answer, sizeof(answer));
 	if(len < 0) {
 		error = (h_errno == HOST_NOT_FOUND || h_errno == NO_DATA) ?
-				"Authoritative FQDN found, but no SPI/EPG (_radioepg._tcp) SRV record" :
+				"Authoritative FQDN found, but no SRV record for this application" :
 				std::string("DNS query failed (") + hstrerror(h_errno) + ")";
 		return false;
 	}
@@ -411,6 +426,78 @@ int RadioDNSResolver::ConnectTCP(const std::string& host, int port, std::string&
 	return fd;
 }
 #endif
+
+namespace {
+
+// --- system root certificates -----------------------------------------------------------------
+// The SPI server advertised by _radiospi._tcp is required to serve over TLS (ETSI TS 102 818
+// clause 10.2.2.3), so its certificate is actually validated - a certificate a real receiver would
+// refuse is a finding, not a detail. That needs the system's root certificates, which OpenSSL only
+// finds by itself on a system that installed it: the OpenSSL linked into EDIScope's Windows build
+// (MSYS2) and into its macOS bundle (Homebrew) points at a directory of the build machine, absent
+// on the user's. They are therefore looked up here, once, and shared by every TLS context.
+X509_STORE *trust_store = nullptr;
+bool trust_store_usable = false;
+std::once_flag trust_store_once;
+
+void LoadTrustStore() {
+	trust_store = X509_STORE_new();
+	if(!trust_store)
+		return;
+
+#ifdef _WIN32
+	// Windows keeps no OpenSSL-style CA store: its own root store, through CryptoAPI
+	int loaded = 0;
+	if(HCERTSTORE system_store = CertOpenSystemStoreA(0, "ROOT")) {
+		PCCERT_CONTEXT cert = nullptr;
+		while((cert = CertEnumCertificatesInStore(system_store, cert)) != nullptr) {
+			const unsigned char *der = cert->pbCertEncoded;
+			if(X509 *x509 = d2i_X509(nullptr, &der, cert->cbCertEncoded)) {
+				if(X509_STORE_add_cert(trust_store, x509) == 1)
+					loaded++;
+				X509_free(x509);
+			}
+		}
+		CertCloseStore(system_store, 0);
+	}
+	trust_store_usable = loaded > 0;
+#else
+	// OpenSSL's own compiled-in locations first (right on a system that installed it), then the
+	// usual ones - /etc/ssl/cert.pem being macOS' own, which the bundled OpenSSL doesn't know about
+	const char *files[] = {
+		X509_get_default_cert_file(),
+		"/etc/ssl/certs/ca-certificates.crt",	// Debian, Ubuntu, Alpine
+		"/etc/pki/tls/certs/ca-bundle.crt",		// Red Hat, Fedora
+		"/etc/ssl/ca-bundle.pem",				// openSUSE
+		"/etc/ssl/cert.pem",					// macOS, FreeBSD
+	};
+	for(const char *file : files) {
+		if(file && access(file, R_OK) == 0 && X509_STORE_load_locations(trust_store, file, nullptr) == 1) {
+			trust_store_usable = true;
+			return;
+		}
+	}
+
+	const char *dirs[] = {X509_get_default_cert_dir(), "/etc/ssl/certs", "/etc/pki/tls/certs"};
+	for(const char *dir : dirs) {
+		if(dir && access(dir, R_OK | X_OK) == 0 && X509_STORE_load_locations(trust_store, nullptr, dir) == 1) {
+			trust_store_usable = true;
+			return;
+		}
+	}
+#endif
+}
+
+}	// anonymous namespace
+
+bool RadioDNSResolver::IsTLSCertificateError(const std::string& error) {
+	return error.rfind(TLS_CERT_ERROR_PREFIX, 0) == 0;
+}
+
+bool RadioDNSResolver::TLSTrustStoreAvailable() {
+	std::call_once(trust_store_once, LoadTrustStore);
+	return trust_store_usable;
+}
 
 bool RadioDNSResolver::ParseHttpResponse(const std::string& response, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error) {
 	if(response.empty()) {
@@ -534,7 +621,7 @@ bool RadioDNSResolver::HttpGet(const std::string& host, int port, const std::str
 	return ParseHttpResponse(response, status, content_type, body, location, error);
 }
 
-bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error) {
+bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::string& path, int& status, std::string& content_type, std::string& body, std::string& location, std::string& error, bool verify) {
 	int fd = ConnectTCP(host, port, error);
 	if(fd < 0)
 		return false;
@@ -546,9 +633,22 @@ bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::st
 		return false;
 	}
 
+	// nothing is checked without it: on a system with no root certificates at all, the caller is
+	// told (TLSTrustStoreAvailable()) rather than every server being declared untrustworthy
+	verify = verify && TLSTrustStoreAvailable();
+	if(verify) {
+		SSL_CTX_set1_verify_cert_store(ctx, trust_store);	// shared, reference-counted
+		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+	}
+
 	SSL *ssl = SSL_new(ctx);
 	SSL_set_fd(ssl, fd);
 	SSL_set_tlsext_host_name(ssl, host.c_str());	// SNI - many hosts/CDNs need it to pick the right certificate/vhost
+	if(verify) {
+		// the certificate has to be this host's, not just a valid one (RFC 6125)
+		SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+		SSL_set1_host(ssl, host.c_str());
+	}
 
 	bool ok = true;
 	std::string response;
@@ -559,12 +659,17 @@ bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::st
 		// OpenSSL 3 reports as "want read" (the socket is blocking, so that is all it can mean)
 		unsigned long ssl_error = ERR_get_error();
 		int ssl_reason = SSL_get_error(ssl, connect_result);
+		long verify_result = SSL_get_verify_result(ssl);
 #ifdef _WIN32
 		bool timed_out = WSAGetLastError() == WSAETIMEDOUT;
 #else
 		bool timed_out = errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
-		if(ssl_error) {
+		if(verify && verify_result != X509_V_OK) {
+			// what the handshake actually broke on: an expired, self-signed, wrong-host, ...
+			// certificate - the one thing the server itself has to fix
+			error = std::string(TLS_CERT_ERROR_PREFIX) + " " + X509_verify_cert_error_string(verify_result);
+		} else if(ssl_error) {
 			char err_buf[256];
 			ERR_error_string_n(ssl_error, err_buf, sizeof(err_buf));
 			error = std::string("TLS handshake failed: ") + err_buf;
@@ -610,7 +715,7 @@ bool RadioDNSResolver::HttpsGet(const std::string& host, int port, const std::st
 	return ParseHttpResponse(response, status, content_type, body, location, error);
 }
 
-bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url) {
+bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::string& content_type, std::string& body, std::string& error, std::string *final_url, bool verify_tls) {
 	static const std::string PREFIX_HTTP = "http://";
 	static const std::string PREFIX_HTTPS = "https://";
 
@@ -652,7 +757,7 @@ bool RadioDNSResolver::HttpGetUrl(const std::string& url, int& status, std::stri
 		std::string location;
 		content_type.clear();
 		body.clear();
-		bool ok = is_https ? HttpsGet(host, port, path, status, content_type, body, location, error) :
+		bool ok = is_https ? HttpsGet(host, port, path, status, content_type, body, location, error, verify_tls) :
 				HttpGet(host, port, path, status, content_type, body, location, error);
 		if(final_url)
 			*final_url = current_url;
@@ -722,14 +827,18 @@ std::mutex HostSlot::mutex;
 std::condition_variable HostSlot::freed;
 std::map<std::string, int> HostSlot::used;
 
-HTTP_FETCH FetchWithRetry(const std::string& url) {
+HTTP_FETCH FetchWithRetry(const std::string& url, bool verify_tls) {
 	HTTP_FETCH result;
 	for(int attempt = 0; attempt < HTTP_ATTEMPTS; attempt++) {
 		if(attempt)
 			std::this_thread::sleep_for(std::chrono::milliseconds(HTTP_RETRY_DELAY_MS << (attempt - 1)));
 		HostSlot slot(url);	// (a redirect is most often to the same server, e.g. http:// to https://)
 		result = HTTP_FETCH();
-		result.ok = RadioDNSResolver::HttpGetUrl(url, result.status, result.content_type, result.body, result.error, &result.final_url);
+		result.ok = RadioDNSResolver::HttpGetUrl(url, result.status, result.content_type, result.body, result.error, &result.final_url, verify_tls);
+		// a rejected certificate is the server's own answer, not a passing failure: asking again
+		// would only repeat it
+		if(verify_tls && RadioDNSResolver::IsTLSCertificateError(result.error))
+			break;
 		if(result.ok && result.status < 500)
 			break;
 	}
@@ -739,7 +848,9 @@ HTTP_FETCH FetchWithRetry(const std::string& url) {
 std::mutex shared_fetches_mutex;
 std::map<std::string, std::pair<std::chrono::steady_clock::time_point, std::shared_future<HTTP_FETCH>>> shared_fetches;
 
-HTTP_FETCH SharedFetch(const std::string& url) {
+HTTP_FETCH SharedFetch(const std::string& url, bool verify_tls = false) {
+	// a validated fetch and an unvalidated one of the same URL aren't the same fetch
+	const std::string key = (verify_tls ? "verified " : "") + url;
 	std::promise<HTTP_FETCH> promise;
 	std::shared_future<HTTP_FETCH> future;
 	bool fetch_here = false;
@@ -753,22 +864,22 @@ HTTP_FETCH SharedFetch(const std::string& url) {
 			else
 				++it;
 		}
-		auto it = shared_fetches.find(url);
+		auto it = shared_fetches.find(key);
 		if(it != shared_fetches.end()) {
 			future = it->second.second;
 		} else {
 			future = promise.get_future().share();
-			shared_fetches[url] = std::make_pair(now, future);
+			shared_fetches[key] = std::make_pair(now, future);
 			fetch_here = true;
 		}
 	}
 	if(!fetch_here)
 		return future.get();
 
-	HTTP_FETCH result = FetchWithRetry(url);
+	HTTP_FETCH result = FetchWithRetry(url, verify_tls);
 	promise.set_value(result);
 	std::lock_guard<std::mutex> lock(shared_fetches_mutex);
-	auto it = shared_fetches.find(url);
+	auto it = shared_fetches.find(key);
 	if(it != shared_fetches.end()) {
 		if(!result.ok || result.status != 200)
 			shared_fetches.erase(it);	// a failure: asked again next time
@@ -819,6 +930,30 @@ void ExtractSIService(const XMLNode& node, RDNS_XML_SERVICE& out) {
 	}
 }
 
+// what one SI.xml says about a service provider or a service, as a single comparable string: the
+// names, the descriptions, the logos and the bearers, the logo URLs without their scheme. Used to
+// compare the documents served by the two SPI transports (see Resolve()), where anything else
+// would differ for legitimate reasons
+std::string ServiceFingerprint(const RDNS_XML_SERVICE& service) {
+	std::vector<std::string> items;
+	for(const RDNS_XML_LOGO& logo : service.logos) {
+		std::string url = logo.url;
+		for(const std::string& scheme : {std::string("http://"), std::string("https://")})
+			if(url.compare(0, scheme.size(), scheme) == 0)
+				url = url.substr(scheme.size());
+		items.push_back("logo|" + logo.type + "|" + std::to_string(logo.width) + "x" + std::to_string(logo.height) + "|" + logo.mime + "|" + url);
+	}
+	for(const RDNS_XML_BEARER& bearer : service.bearers)
+		items.push_back("bearer|" + bearer.id + "|" + bearer.cost + "|" + bearer.bitrate + "|" + bearer.mime);
+	std::sort(items.begin(), items.end());	// the order they are listed in needn't match
+
+	std::string fingerprint = service.short_name + "\n" + service.medium_name + "\n" + service.long_name + "\n" +
+			service.short_description + "\n" + service.long_description + "\n";
+	for(const std::string& item : items)
+		fingerprint += item + "\n";
+	return fingerprint;
+}
+
 }	// anonymous namespace
 
 bool RadioDNSResolver::ParseSIXml(const std::string& xml, const std::string& own_bearer_uri, RDNS_XML_SERVICE& out_provider, RDNS_XML_SERVICE& out_service, bool& out_service_matched) {
@@ -864,6 +999,85 @@ bool RadioDNSResolver::FetchLogo(RDNS_XML_LOGO& logo) {
 	return true;
 }
 
+void RadioDNSResolver::ResolveSPIBranch(RDNS_SPI_BRANCH& branch, const std::string& authoritative_fqdn, const std::string& own_bearer_uri) {
+	// ETSI TS 102 818 clause 10.2.2.1: "The present document defines two DNS SRV service names:
+	// for application servers not supporting TLS: radioepg; for application servers requiring
+	// TLS: radiospi."
+	branch.srv.attempted = true;
+	branch.srv.success = QuerySRV(std::string(branch.tls ? "_radiospi._tcp." : "_radioepg._tcp.") + authoritative_fqdn,
+			branch.srv_target, branch.srv_port, branch.srv.detail);
+	if(branch.srv.success)
+		branch.srv.detail = "SPI server: " + branch.srv_target + ":" + std::to_string(branch.srv_port);
+	else
+		return;
+
+	// clauses 10.2.2.2 and 10.2.2.3: the same path on both transports, only the scheme differs -
+	// redirects followed (some providers redirect their legacy HTTP server to https://)
+	branch.http.attempted = true;
+	std::string si_url = std::string(branch.tls ? "https://" : "http://") + branch.srv_target + ":" + std::to_string(branch.srv_port) + "/radiodns/spi/3.1/SI.xml";
+	// a server that advertises _radiospi._tcp requires TLS: its certificate is validated, as a
+	// receiver would (the legacy transport is plain HTTP, there is nothing to validate there)
+	bool verify = branch.tls;
+	HTTP_FETCH si_fetch = SharedFetch(si_url, verify);
+	branch.http_status = si_fetch.status;
+	branch.http_content_type = si_fetch.content_type;
+	branch.si_xml = si_fetch.body;
+	branch.http.detail = si_fetch.error;
+	branch.tls_unverified = verify && !TLSTrustStoreAvailable();
+
+	std::string redirected = si_fetch.final_url != si_url ? ", redirected to " + si_fetch.final_url : "";
+	std::string unverified = branch.tls_unverified ? ", certificate not verified (no root certificates on this system)" : "";
+	if(si_fetch.ok && branch.http_status == 200) {
+		branch.http.success = true;
+		branch.http.detail = "HTTP 200 OK, " + std::to_string(branch.si_xml.size()) + " bytes (" + branch.http_content_type + ")" + redirected + unverified;
+	} else if(si_fetch.ok) {
+		branch.http.success = false;
+		branch.http.detail = "HTTP " + std::to_string(branch.http_status) + " (expected 200)" + redirected;
+	} else if(!redirected.empty()) {
+		branch.http.detail += redirected;
+	}
+	// else: branch.http.detail was already set by HttpGetUrl() to the connection/protocol error
+	// (after the last attempt, see FetchWithRetry)
+
+	if(!branch.http.success)
+		return;
+
+	// what the document actually holds: a receiver needs it well-formed, listing this very
+	// service, and its logos reachable - anything less and the service has no usable SPI here
+	branch.si.attempted = true;
+	branch.si_parsed = ParseSIXml(branch.si_xml, own_bearer_uri, branch.si_provider, branch.si_service, branch.si_service_matched);
+	if(!branch.si_parsed) {
+		branch.si.detail = "not a well-formed <serviceInformation> document (ETSI TS 102 818)";
+		return;
+	}
+	if(!branch.si_service_matched) {
+		branch.si.detail = "no <service> of this SI.xml carries this service's bearer (" + own_bearer_uri + ")";
+		return;
+	}
+
+	int logos = 0, logos_failed = 0;
+	for(std::vector<RDNS_XML_LOGO> *list : {&branch.si_service.logos, &branch.si_provider.logos}) {
+		for(RDNS_XML_LOGO& logo : *list) {
+			if(FetchLogo(logo))
+				logos++;
+			else
+				logos_failed++;
+		}
+	}
+	if(branch.si_service.logos.empty()) {
+		branch.si.detail = "this service found, but it carries no logo (<multimedia>)";
+		return;
+	}
+	if(logos_failed) {
+		branch.si.detail = "this service found, but " + std::to_string(logos_failed) + " of its " +
+				std::to_string(logos + logos_failed) + " logos couldn't be fetched";
+		return;
+	}
+
+	branch.si.success = true;
+	branch.si.detail = "this service found, " + std::to_string(logos) + (logos == 1 ? " logo" : " logos") + " fetched";
+}
+
 RDNS_RESULT RadioDNSResolver::Resolve(int ecc, int eid, uint32_t sid, bool sid_32bit, int scids) {
 	RDNS_RESULT result;
 
@@ -880,51 +1094,24 @@ RDNS_RESULT RadioDNSResolver::Resolve(int ecc, int eid, uint32_t sid, bool sid_3
 	result.cname.success = QueryCNAME(result.fqdn, result.authoritative_fqdn, result.cname.detail);
 	if(result.cname.success)
 		result.cname.detail = "Authoritative FQDN: " + result.authoritative_fqdn;
-	if(!result.cname.success)
+	else
 		return result;
 
-	result.srv.attempted = true;
-	result.srv.success = QuerySRV("_radioepg._tcp." + result.authoritative_fqdn, result.srv_target, result.srv_port, result.srv.detail);
-	if(result.srv.success)
-		result.srv.detail = "SPI server: " + result.srv_target + ":" + std::to_string(result.srv_port);
-	if(!result.srv.success)
-		return result;
+	// both SPI transports, independently: a provider advertising only one of the two supports
+	// RadioDNS only partly, which is exactly what this is meant to show
+	std::string own_bearer_uri = BuildDABBearerURI(result.gcc, eid, sid, sid_32bit, scids);
+	ResolveSPIBranch(result.tls, result.authoritative_fqdn, own_bearer_uri);
+	ResolveSPIBranch(result.legacy, result.authoritative_fqdn, own_bearer_uri);
 
-	result.http.attempted = true;
-	// path per RadioDNS's "HOWTO - Make an SI file accessible to RadioDNS Hybrid Radio Devices" -
-	// redirects followed (e.g. to https://, as some providers do)
-	std::string si_url = "http://" + result.srv_target + ":" + std::to_string(result.srv_port) + "/radiodns/spi/3.1/SI.xml";
-	HTTP_FETCH si_fetch = SharedFetch(si_url);
-	result.http_status = si_fetch.status;
-	result.http_content_type = si_fetch.content_type;
-	result.si_xml = si_fetch.body;
-	result.http.detail = si_fetch.error;
-	std::string si_final_url = si_fetch.final_url;
-	bool http_exchange_ok = si_fetch.ok;
-	std::string redirected = si_final_url != si_url ? ", redirected to " + si_final_url : "";
-	if(http_exchange_ok && result.http_status == 200) {
-		result.http.success = true;
-		result.http.detail = "HTTP 200 OK, " + std::to_string(result.si_xml.size()) + " bytes (" + result.http_content_type + ")" + redirected;
-	} else if(http_exchange_ok) {
-		result.http.success = false;
-		result.http.detail = "HTTP " + std::to_string(result.http_status) + " (expected 200)" + redirected;
-	} else if(!redirected.empty()) {
-		result.http.detail += redirected;
-	}
-	// else: result.http.detail was already set by HttpGetUrl() to the connection/protocol error (after
-	// the last attempt, see FetchWithRetry)
-
-	if(result.http.success) {
-		std::string own_bearer_uri = BuildDABBearerURI(result.gcc, eid, sid, sid_32bit, scids);
-		result.si_parsed = ParseSIXml(result.si_xml, own_bearer_uri, result.si_provider, result.si_service, result.si_service_matched);
-
-		if(result.si_parsed) {
-			for(RDNS_XML_LOGO& logo : result.si_provider.logos)
-				FetchLogo(logo);
-			for(RDNS_XML_LOGO& logo : result.si_service.logos)
-				FetchLogo(logo);
-		}
-	}
+	// The same service described differently depending on how a receiver reaches it. The two
+	// documents are never byte-identical in practice, and needn't be: the creationTime is stamped
+	// at each request, and a provider doing it right serves its logo URLs in the scheme of the
+	// transport the document came over (seen on the BBC's). What has to agree is what they say
+	// about this service and its provider.
+	result.si_differs = result.tls.Fetched() && result.legacy.Fetched() &&
+			(ServiceFingerprint(result.tls.si_provider) + ServiceFingerprint(result.tls.si_service) !=
+			 ServiceFingerprint(result.legacy.si_provider) + ServiceFingerprint(result.legacy.si_service) ||
+			 result.tls.si_service_matched != result.legacy.si_service_matched);
 
 	return result;
 }

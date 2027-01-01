@@ -63,7 +63,12 @@ private:
 
 	QLabel *detail_title;
 	QPushButton *test_selected_button;
-	QLabel *stage_values[5];	// FQDN, GCC, DNS CNAME, DNS SRV, HTTP
+	// FQDN, GCC, DNS CNAME, then per SPI transport (TLS first, legacy second) its DNS SRV and its
+	// SI.xml, and last the comparison of the two documents (only shown when both were fetched)
+	static const int STAGE_COUNT = 8;
+	static const int STAGE_SI_MATCH = 7;
+	QLabel *stage_titles[STAGE_COUNT];
+	QLabel *stage_values[STAGE_COUNT];
 	QTabWidget *result_tabs;
 
 	// "Info" tab
